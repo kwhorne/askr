@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.10.0; ARCH=$(uname -m)
+VER=v1.10.1; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.10.0     # or :1.10 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.10.1     # or :1.10 to follow patches
 ```
 
 Pin the **exact** version in production and bump it deliberately. `:1.10` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.10.0-full`) are the same server built with the optional features
+The `-full` tags (`1.10.1-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,23 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.10.1
+
+**Nothing to change. Upgrade if you broadcast through Askr** (SSE or Pusher): an event
+published at the same moment as another could be lost before.
+
+What you may notice:
+
+- Pusher clients get `1001 going away` when a reload or recycle drains their worker, and
+  reconnect at once. They used to see the connection drop when the worker exited.
+- With several `[[pusher.app]]`, a burst on one app no longer disconnects clients of
+  another.
+- A persisted queue ring (`[queue] persist`) is found and drained as before. Its name and
+  hashes are unchanged; they no longer depend on the Rust toolchain.
+- `docker build` of the base image now needs the `.minisig` next to each release tarball,
+  and checks it against `keys/release.pub`. Releases from 1.5.0 on have one; to build an
+  image of an older release, use the Dockerfile from that release.
 
 ### To 1.10.0
 

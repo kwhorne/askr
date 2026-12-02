@@ -3,7 +3,14 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.10.1 — 2026-12-02
+
+Fixes found in an outside review of 1.10.0. The one that matters most: a broadcast event
+could be lost when two were published at once, for SSE and Pusher alike. Also: Pusher
+apps no longer disturb each other's clients, a reload closes WebSockets cleanly, the
+persisted queue ring no longer depends on std's hash algorithm, and the Docker image
+checks the release signature. Verified with `pusher-js` against a laravel-rust 0.1.4
+application.
 
 ### Fixed
 
