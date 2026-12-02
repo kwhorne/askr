@@ -196,6 +196,9 @@ pub struct Config {
     /// `[server] upstream`: forward what the docroot doesn't hold to this HTTP server
     /// instead of running PHP.
     pub upstream: Option<Arc<Upstream>>,
+    /// Applications Askr runs itself (`[server.app]`, `[site.app]`); their sites'
+    /// `upstream` reads the port each serves on from shared memory.
+    pub apps: Vec<crate::managed::App>,
 }
 
 /// A virtual host: its docroot + front controller, matched by `hosts`.
@@ -752,7 +755,7 @@ where
     // What serves a request the docroot has no file for: the upstream, or PHP's front
     // controller — as `askr why` names it in the `site` and `route` steps.
     let backend = || match upstream {
-        Some(u) => format!("upstream {}", u.targets().join(", ")),
+        Some(u) => format!("upstream {}", u.describe()),
         None => front_controller.display().to_string(),
     };
     let dynamic = || match upstream {

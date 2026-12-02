@@ -266,6 +266,14 @@ pub fn trigger_reload() {
     begin_reload();
 }
 
+/// A deploy: roll the workers, and replace every application Askr runs with its new
+/// build (`[site.app]`). `askr reload`, SIGHUP and `POST /api/reload` — but not a renewed
+/// certificate, which has nothing to do with the applications.
+pub fn trigger_deploy() {
+    crate::managed::request_deploy();
+    begin_reload();
+}
+
 /// Poll the TLS cert (and key) mtime and trigger a graceful reload when it changes,
 /// so an external renewal (certbot etc.) is picked up with no downtime. Cheap: two
 /// `stat`s every 30 s. Only changes *after* startup trigger a reload.
@@ -416,6 +424,12 @@ pub(crate) fn supervise(
 
     let workers = total;
     WORKER_COUNT.store(workers, Ordering::SeqCst);
+    // The port table the web workers read a managed application's address from: mapped
+    // before the first fork, so every worker shares the master's.
+    if !config.apps.is_empty() {
+        crate::managed::init();
+    }
+    let mut apps = crate::managed::Manager::new(config.apps.clone());
     START_TIME.store(now_secs(), Ordering::SeqCst);
     let listen_fd: RawFd = listener.as_raw_fd();
 
@@ -552,6 +566,9 @@ pub(crate) fn supervise(
     }
 
     install_signals();
+    // Applications Askr runs: after the initial fork storm, for the reason given above
+    // the admin plane — starting one spawns a probe thread.
+    apps.boot();
     tracing::info!(
         %config.listen,
         workers,
@@ -577,6 +594,15 @@ pub(crate) fn supervise(
             let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if pid <= 0 {
                 break; // 0 = none exited yet, -1 = no children
+            }
+            if !CHILDREN
+                .iter()
+                .take(workers)
+                .any(|c| c.load(Ordering::SeqCst) == pid)
+            {
+                // Not a web worker or sidecar: one of a managed application's processes.
+                apps.reaped(pid, status);
+                continue;
             }
             for (i, child) in CHILDREN.iter().enumerate().take(workers) {
                 if child.load(Ordering::SeqCst) == pid {
@@ -638,6 +664,7 @@ pub(crate) fn supervise(
                                          cert (must be X.509 v3 with a SAN) / config; giving up"
                                     );
                                     kill_all(libc::SIGTERM);
+                                    crate::managed::signal_all(libc::SIGTERM);
                                     std::process::exit(1);
                                 }
                             }
@@ -919,7 +946,15 @@ pub(crate) fn supervise(
             warned_stale.retain(|k, _| seen.iter().any(|s| s == k));
         }
 
-        if SHUTDOWN.load(Ordering::SeqCst) && CHILDREN.iter().all(|c| c.load(Ordering::SeqCst) == 0)
+        // Managed applications: start, swap, restart, drain.
+        if SHUTDOWN.load(Ordering::SeqCst) && !apps.stopping() {
+            apps.shutdown();
+        }
+        apps.tick();
+
+        if SHUTDOWN.load(Ordering::SeqCst)
+            && CHILDREN.iter().all(|c| c.load(Ordering::SeqCst) == 0)
+            && apps.idle()
         {
             break;
         }
@@ -1228,6 +1263,7 @@ pub(crate) fn kill_all(sig: libc::c_int) {
 extern "C" fn on_terminate(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
     kill_all(libc::SIGTERM);
+    crate::managed::signal_all(libc::SIGTERM);
 }
 
 /// Roll (gracefully restart) the next worker slot: SIGTERM one worker so it
@@ -1256,6 +1292,7 @@ pub(crate) fn roll_next() {
 /// With canary enabled, roll only the first worker, then health-check it (in the
 /// reaper) before rolling the rest — a bad deploy takes down one worker, not all.
 extern "C" fn on_reload(_sig: libc::c_int) {
+    crate::managed::request_deploy();
     begin_reload();
 }
 
