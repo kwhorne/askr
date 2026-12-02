@@ -153,7 +153,7 @@ async fn handle(
         (&Method::GET, "/api/why") => why(&req, &info).await,
         (&Method::GET, "/api/routes") => json(to_json(&crate::top::doc())),
         (&Method::POST, "/api/reload") => {
-            crate::supervisor::trigger_reload();
+            crate::supervisor::trigger_deploy();
             json(r#"{"ok":true,"action":"reload"}"#.to_string())
         }
         _ => Response::builder()
@@ -449,6 +449,7 @@ fn status_json(info: &Info) -> String {
         state_bleed_dropped,
         verify: crate::verify::report(),
         rollout: s.rollout,
+        apps: crate::managed::status(),
         sandbox,
         pids: s.pids,
         workers,
@@ -614,6 +615,9 @@ struct StatusDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     verify: Option<crate::verify::Report>,
     rollout: &'static str,
+    /// Applications Askr runs (`[site.app]`). Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    apps: Vec<crate::managed::Status>,
     sandbox: SandboxDoc,
     workers: Vec<WorkerDoc>,
     pids: Vec<i32>,

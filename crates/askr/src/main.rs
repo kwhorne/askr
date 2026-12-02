@@ -22,6 +22,7 @@ mod explain;
 mod ffi;
 #[cfg(feature = "http3")]
 mod http3;
+mod managed;
 mod metrics;
 mod ns;
 #[cfg(feature = "observ")]
@@ -676,6 +677,7 @@ fn main() -> anyhow::Result<()> {
                         upstream: None,
                         upstream_timeout: None,
                         upstream_retry: None,
+                        app: None,
                         app_id,
                     },
                     worker: config::WorkerSection {
@@ -762,6 +764,7 @@ fn main() -> anyhow::Result<()> {
                     docroot,
                     front,
                     upstream: None,
+                    apps: Vec::new(),
                     pusher_apps: Vec::new(),
                     sites: Vec::new(),
                     workers,
@@ -1018,11 +1021,17 @@ fn main() -> anyhow::Result<()> {
                 || config.max_rss_mb > 0
                 || admin_listen.is_some()
                 || has_sidecars
+                || !config.apps.is_empty()
                 || acme;
             if cow {
                 anyhow::ensure!(
                     config.worker_script.is_some(),
                     "--cow requires --worker-script"
+                );
+                anyhow::ensure!(
+                    config.apps.is_empty(),
+                    "--cow cannot run [server.app] / [site.app]: the CoW template has no \
+                     supervisor for them. Run without --cow."
                 );
                 if admin_listen.is_some() || has_sidecars {
                     tracing::warn!("--cow: admin plane and sidecars are unavailable in CoW mode");
