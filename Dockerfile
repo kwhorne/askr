@@ -20,11 +20,14 @@ ARG TARGETARCH
 RUN set -eux; \
     for i in 1 2 3 4 5 6; do \
       apt-get -o Acquire::Retries=5 update \
-        && apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates \
+        && apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates minisign \
         && break; \
       echo "apt attempt $i failed (mirror flaky); retrying in 15s"; sleep 15; \
     done; \
     rm -rf /var/lib/apt/lists/*
+# The key `askr upgrade` trusts, from the source being built — not from the release
+# page, which is what the signature has to be checked against.
+COPY keys/release.pub /tmp/release.pub
 RUN set -eux; \
     case "$TARGETARCH" in \
       amd64) A=x86_64 ;; \
@@ -42,6 +45,11 @@ RUN set -eux; \
     # tarball, so running sha256sum -c from /tmp resolves it; a mismatch fails the build.
     curl -fsSL --retry 30 --retry-delay 20 --retry-all-errors -o "/tmp/${TGZ}.sha256" "${BASE}.sha256"; \
     ( cd /tmp && sha256sum -c "${TGZ}.sha256" ); \
+    # The checksum comes from the same release page as the tarball, so it proves the
+    # download intact, not who made it. The minisign signature does: it verifies against
+    # keys/release.pub from this source tree, as `askr upgrade` does.
+    curl -fsSL --retry 30 --retry-delay 20 --retry-all-errors -o "/tmp/${TGZ}.minisig" "${BASE}.minisig"; \
+    minisign -Vm "/tmp/${TGZ}" -p /tmp/release.pub; \
     mkdir -p /opt/askr; \
     tar xzf "/tmp/${TGZ}" -C /opt/askr --strip-components=1
 

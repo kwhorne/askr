@@ -9,9 +9,11 @@
 //!   POST /apps/{app_id}/events       the Pusher HTTP API Laravel's broadcaster
 //!                                    calls server-side to trigger events
 //!
-//! Scope: public channels work fully; `private-`/`presence-` subscriptions are
-//! accepted (auth-signature verification is a follow-up). Enough to replace
-//! Reverb for the common broadcasting case with zero infrastructure.
+//! Scope: public channels work fully. `private-`/`presence-` subscriptions must carry
+//! the HMAC signature Laravel's `/broadcasting/auth` produces whenever a secret is
+//! configured (`[pusher] secret` or a `[[pusher.app]]`); without one they are accepted,
+//! for development. Presence channels are authorised but their member lists are not
+//! tracked yet.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -273,22 +275,39 @@ struct Item {
     except: Option<String>,
 }
 
-/// A per-worker registry of live WebSocket connections. The broadcast-ring
-/// tailer pushes every event to every connection task, which filters by its own
-/// subscriptions (so a client only ever receives channels it subscribed to).
+/// A per-worker registry of live WebSocket connections. The broadcast-ring tailer
+/// hands each event only to the connections of its app that are subscribed to its
+/// channel.
+///
+/// It used to hand every event to every connection, each filtering for itself. A
+/// connection that fell 256 events behind was dropped — so a burst on one app's channel
+/// disconnected a quiet client of another app, which had asked for none of it.
 #[derive(Default)]
 pub struct PusherHub {
-    conns: Mutex<Vec<mpsc::Sender<Item>>>,
+    conns: Mutex<Vec<Conn>>,
 }
 
+struct Conn {
+    tx: mpsc::Sender<Item>,
+    /// `[[pusher.app]]` id, or `None` with a single top-level secret.
+    app: Option<String>,
+    /// The channels this connection is subscribed to, shared with its task.
+    subs: Subs,
+}
+
+type Subs = std::sync::Arc<Mutex<HashSet<String>>>;
+
+/// Events a connection may fall behind by before it is dropped (and reconnects).
+const CONN_QUEUE: usize = 256;
+
 impl PusherHub {
-    fn register(&self) -> mpsc::Receiver<Item> {
-        let (tx, rx) = mpsc::channel(256);
-        self.conns.lock().unwrap().push(tx);
+    fn register(&self, app: Option<String>, subs: Subs) -> mpsc::Receiver<Item> {
+        let (tx, rx) = mpsc::channel(CONN_QUEUE);
+        self.conns.lock().unwrap().push(Conn { tx, app, subs });
         rx
     }
 
-    /// Deliver an event to every connection (each filters by subscription).
+    /// Deliver an event to the connections that asked for it.
     pub fn deliver(&self, channel: &str, payload: &[u8]) {
         let (frame, app, except) = build_event_frame(channel, payload);
         let item = Item {
@@ -297,15 +316,25 @@ impl PusherHub {
             app,
             except,
         };
-        self.conns
-            .lock()
-            .unwrap()
-            .retain(|tx| tx.try_send(item.clone()).is_ok());
+        self.conns.lock().unwrap().retain(|c| {
+            let wanted = c.app == item.app
+                && c.subs
+                    .lock()
+                    .map(|s| s.contains(&item.channel))
+                    .unwrap_or(false);
+            if wanted {
+                // Full: this client can't keep up with its own channels. Dropping it
+                // makes it reconnect and resubscribe, rather than miss events silently.
+                c.tx.try_send(item.clone()).is_ok()
+            } else {
+                !c.tx.is_closed()
+            }
+        });
     }
 
     /// Drop closed connections (called periodically).
     pub fn prune(&self) {
-        self.conns.lock().unwrap().retain(|tx| !tx.is_closed());
+        self.conns.lock().unwrap().retain(|c| !c.tx.is_closed());
     }
 }
 
@@ -386,6 +415,7 @@ pub async fn serve(
     secret: Option<String>,
     app: Option<String>,
     unknown_key: bool,
+    mut drain: tokio::sync::watch::Receiver<bool>,
 ) {
     let Ok(mut ws) = fut.await else {
         return;
@@ -401,8 +431,8 @@ pub async fn serve(
         return;
     }
     let mut ws = FragmentCollector::new(ws);
-    let mut rx = hub.register();
-    let mut subs: HashSet<String> = HashSet::new();
+    let subs: Subs = Default::default();
+    let mut rx = hub.register(app.clone(), subs.clone());
     let sid = socket_id();
 
     let est = format!(
@@ -419,10 +449,21 @@ pub async fn serve(
     loop {
         tokio::select! {
             biased;
+            // The worker is draining (reload, recycle, stop): say so, so pusher-js and
+            // Echo reconnect at once — to a worker that is staying — instead of finding
+            // the connection cut when this process exits.
+            () = draining(&mut drain) => {
+                let _ = ws.write_frame(Frame::close(1001, b"going away")).await;
+                break;
+            }
             item = rx.recv() => {
+                // Checked again here: an event queued just before an unsubscribe.
+                let subscribed = item.as_ref().is_some_and(|i| {
+                    subs.lock().map(|s| s.contains(i.channel.as_str())).unwrap_or(false)
+                });
                 match item {
                     Some(item)
-                        if subs.contains(&item.channel)
+                        if subscribed
                             && item.app == app
                             && item.except.as_deref() != Some(sid.as_str()) =>
                     {
@@ -439,7 +480,11 @@ pub async fn serve(
                 match frame.opcode {
                     OpCode::Close => break,
                     OpCode::Text | OpCode::Binary => {
-                        if let Some(reply) = handle_client_message(&frame.payload, &mut subs, &sid, secret.as_deref()) {
+                        let reply = {
+                            let mut subs = subs.lock().unwrap_or_else(|e| e.into_inner());
+                            handle_client_message(&frame.payload, &mut subs, &sid, secret.as_deref())
+                        };
+                        if let Some(reply) = reply {
                             if ws.write_frame(Frame::text(Payload::Owned(reply.into_bytes()))).await.is_err() {
                                 break;
                             }
@@ -449,6 +494,13 @@ pub async fn serve(
                 }
             }
         }
+    }
+}
+
+/// Resolves once the worker has started draining (at once, if it already has).
+async fn draining(drain: &mut tokio::sync::watch::Receiver<bool>) {
+    if drain.wait_for(|d| *d).await.is_err() {
+        // The sender lives as long as the worker; gone means it is exiting.
     }
 }
 
@@ -900,5 +952,40 @@ mod tests {
         assert_eq!(out, serde_json::json!({"event": "e", "data": "d"}));
 
         assert!(for_sse(trig(Some("shop")).as_bytes()).is_none());
+    }
+
+    /// A burst on one app's channel must not fill — and disconnect — a quiet client of
+    /// another app that happens to use the same channel name.
+    #[test]
+    fn a_burst_in_one_app_does_not_disconnect_another_apps_client() {
+        let hub = PusherHub::default();
+        let subs = |c: &str| -> Subs {
+            std::sync::Arc::new(Mutex::new([c.to_string()].into_iter().collect()))
+        };
+        let mut busy = hub.register(Some("a".into()), subs("demo"));
+        let quiet = hub.register(Some("b".into()), subs("demo"));
+        let unsubscribed = hub.register(Some("a".into()), subs("other"));
+
+        let event = serde_json::json!({
+            "event": "e", "data": "d", ORIGIN: {"app": "a"}
+        })
+        .to_string();
+        for _ in 0..CONN_QUEUE * 2 {
+            hub.deliver("demo", event.as_bytes());
+        }
+
+        let conns = hub.conns.lock().unwrap();
+        assert_eq!(
+            conns.len(),
+            2,
+            "only the client that fell behind on its own channel goes"
+        );
+        assert!(conns.iter().any(|c| c.app.as_deref() == Some("b")));
+        drop(conns);
+        assert!(
+            busy.try_recv().is_ok(),
+            "the subscribed client of app a got the events"
+        );
+        drop((quiet, unsubscribed));
     }
 }

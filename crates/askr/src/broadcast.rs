@@ -97,11 +97,25 @@ pub fn publish(chan: &[u8], payload: &[u8]) -> bool {
     }
     // SAFETY: shared mapping; distinct seq → distinct slot for concurrent
     // publishers (collisions only N apart, caught by the reader's seqlock).
-    unsafe {
-        let seq = (*r).write_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let slot = &raw mut (*r).slots[((seq - 1) % RING_SLOTS) as usize];
-        // Mark in-progress (seq 0) so a reader can't accept a half-written slot.
-        (*slot).seq.store(0, Ordering::Release);
+    unsafe { write_slot(r, chan, payload) };
+    true
+}
+
+/// Reserve the next sequence number and write the event into its slot — the seqlock's
+/// writer side, as `cache.rs` does it.
+///
+/// # Safety
+/// `r` points at a mapped ring; `chan` and `payload` fit their fields.
+unsafe fn write_slot(r: *mut Ring, chan: &[u8], payload: &[u8]) {
+    let seq = (*r).write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let slot = &raw mut (*r).slots[((seq - 1) % RING_SLOTS) as usize];
+    // Mark in-progress (seq 0) so a reader can't accept a half-written slot. The fence
+    // keeps the writes below from becoming visible before the marker: a Release store
+    // orders what came *before* it, not after, and on ARM64 a reader could otherwise see
+    // the new bytes under the old sequence number and accept a torn event.
+    (*slot).seq.store(0, Ordering::SeqCst);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    {
         ptr::write(ptr::addr_of_mut!((*slot).chan_len), chan.len() as u32);
         ptr::write(ptr::addr_of_mut!((*slot).payload_len), payload.len() as u32);
         ptr::copy_nonoverlapping(
@@ -116,7 +130,6 @@ pub fn publish(chan: &[u8], payload: &[u8]) -> bool {
         );
         (*slot).seq.store(seq, Ordering::Release); // commit
     }
-    true
 }
 
 /// The current write sequence — a subscriber starts here to skip history.
@@ -132,6 +145,13 @@ pub fn current_seq() -> u64 {
 
 /// Read events with sequence in `(last, now]`. Returns the events and the new
 /// `last`. Events older than a full ring are dropped.
+///
+/// `last` only moves past events that were delivered or are gone for good. A publisher
+/// takes its sequence number before it writes, so a later one can commit first; skipping
+/// the slot still being written, as this once did, lost that event for every subscriber
+/// — the next read started after it. Now the read stops there and picks it up on the
+/// next pass. A slot that stays unwritten for [`STALL_LIMIT`] (its publisher died
+/// between the two steps) is given up on, so one dead process cannot stall the ring.
 pub fn read_from(last: u64) -> (Vec<Delivered>, u64) {
     #[cfg(feature = "sql-backend")]
     if crate::broadcast_sql::enabled() {
@@ -140,33 +160,89 @@ pub fn read_from(last: u64) -> (Vec<Delivered>, u64) {
     let Some(r) = ring() else {
         return (Vec::new(), last);
     };
-    let w = unsafe { (*r).write_seq.load(Ordering::Acquire) };
+    let mut stall = STALL.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the ring is mapped for the life of the process.
+    unsafe { read_ring(r, last, &mut stall, std::time::Instant::now()) }
+}
+
+/// How long a reserved but unwritten slot holds up the readers.
+const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The slot this process's reader is waiting on, and since when.
+static STALL: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// The seqlock's reader side, on any ring.
+///
+/// # Safety
+/// `r` points at a mapped ring.
+unsafe fn read_ring(
+    r: *const Ring,
+    last: u64,
+    stall: &mut Option<(u64, std::time::Instant)>,
+    now: std::time::Instant,
+) -> (Vec<Delivered>, u64) {
+    let w = (*r).write_seq.load(Ordering::Acquire);
     if w == 0 || w <= last {
-        return (Vec::new(), w);
+        return (Vec::new(), last.max(w));
     }
     let start = (last + 1).max(w.saturating_sub(RING_SLOTS - 1));
     let mut out = Vec::new();
+    let mut done = start - 1;
     for s in start..=w {
-        // SAFETY: shared mapping; seqlock ensures we only accept a fully-written,
-        // non-overwritten slot; lengths are clamped before slicing.
-        unsafe {
-            let slot = &raw const (*r).slots[((s - 1) % RING_SLOTS) as usize];
-            if (*slot).seq.load(Ordering::Acquire) != s {
-                continue;
-            }
-            let clen = (ptr::read(ptr::addr_of!((*slot).chan_len)) as usize).min(CHAN_MAX);
-            let plen = (ptr::read(ptr::addr_of!((*slot).payload_len)) as usize).min(PAYLOAD_MAX);
-            let chan =
-                std::slice::from_raw_parts(ptr::addr_of!((*slot).chan) as *const u8, clen).to_vec();
-            let payload =
-                std::slice::from_raw_parts(ptr::addr_of!((*slot).payload) as *const u8, plen)
-                    .to_vec();
-            if (*slot).seq.load(Ordering::Acquire) == s {
-                out.push((chan, payload));
-            }
+        let slot = &raw const (*r).slots[((s - 1) % RING_SLOTS) as usize];
+        let v1 = (*slot).seq.load(Ordering::Acquire);
+        if v1 > s {
+            // Overwritten by a later lap: this reader fell a whole ring behind.
+            done = s;
+            continue;
         }
+        if v1 != s {
+            // Reserved, not yet committed (0, or the previous lap's number).
+            match *stall {
+                Some((seq, since)) if seq == s && now.duration_since(since) >= STALL_LIMIT => {
+                    tracing::warn!(
+                        seq = s,
+                        "broadcast: an event was reserved and never \
+                        written (its publisher died?) — skipping it"
+                    );
+                    *stall = None;
+                    done = s;
+                    continue;
+                }
+                Some((seq, _)) if seq == s => {}
+                _ => *stall = Some((s, now)),
+            }
+            break;
+        }
+        // Volatile for the lengths and a copy for the bytes, then a fence before the
+        // second look at the counter, so no read above can move past it — the same
+        // reader `cache.rs` uses.
+        let clen = (ptr::read_volatile(ptr::addr_of!((*slot).chan_len)) as usize).min(CHAN_MAX);
+        let plen =
+            (ptr::read_volatile(ptr::addr_of!((*slot).payload_len)) as usize).min(PAYLOAD_MAX);
+        let mut chan = vec![0u8; clen];
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!((*slot).chan) as *const u8,
+            chan.as_mut_ptr(),
+            clen,
+        );
+        let mut payload = vec![0u8; plen];
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!((*slot).payload) as *const u8,
+            payload.as_mut_ptr(),
+            plen,
+        );
+        std::sync::atomic::fence(Ordering::Acquire);
+        if (*slot).seq.load(Ordering::Relaxed) == s {
+            out.push((chan, payload));
+        }
+        // Changed under us: only a later lap rewrites a committed slot.
+        done = s;
     }
-    (out, w)
+    if stall.is_some_and(|(seq, _)| seq <= done) {
+        *stall = None;
+    }
+    (out, done)
 }
 
 // --- PHP bridge -----------------------------------------------------------
@@ -214,5 +290,95 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0], (b"orders".to_vec(), b"created:1".to_vec()));
         assert_eq!(events[1], (b"chat".to_vec(), b"hi".to_vec()));
+    }
+
+    /// A ring of its own, so these tests don't share sequence numbers with others.
+    fn local_ring() -> *mut Ring {
+        let layout = std::alloc::Layout::new::<Ring>();
+        // SAFETY: all-zero is an empty ring; leaked for the test's life.
+        unsafe { std::alloc::alloc_zeroed(layout) as *mut Ring }
+    }
+
+    /// Take a sequence number without writing it: a publisher between its two steps.
+    unsafe fn reserve(r: *mut Ring) -> u64 {
+        (*r).write_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    unsafe fn commit(r: *mut Ring, seq: u64, chan: &[u8], payload: &[u8]) {
+        let slot = &raw mut (*r).slots[((seq - 1) % RING_SLOTS) as usize];
+        (*slot).chan_len = chan.len() as u32;
+        (*slot).payload_len = payload.len() as u32;
+        ptr::copy_nonoverlapping(
+            chan.as_ptr(),
+            ptr::addr_of_mut!((*slot).chan) as *mut u8,
+            chan.len(),
+        );
+        ptr::copy_nonoverlapping(
+            payload.as_ptr(),
+            ptr::addr_of_mut!((*slot).payload) as *mut u8,
+            payload.len(),
+        );
+        (*slot).seq.store(seq, Ordering::Release);
+    }
+
+    #[test]
+    fn an_event_committed_out_of_order_is_still_delivered() {
+        let r = local_ring();
+        let mut stall = None;
+        let t0 = std::time::Instant::now();
+        unsafe {
+            let a = reserve(r); // a publisher is preempted here...
+            write_slot(r, b"c", b"second"); // ...while the next one finishes
+            let (got, last) = read_ring(r, 0, &mut stall, t0);
+            assert!(got.is_empty(), "nothing past the unwritten slot yet");
+            assert_eq!(last, 0, "and the reader stays before it");
+
+            commit(r, a, b"c", b"first");
+            let (got, last) = read_ring(r, last, &mut stall, t0);
+            let payloads: Vec<&[u8]> = got.iter().map(|(_, p)| p.as_slice()).collect();
+            assert_eq!(payloads, [b"first".as_slice(), b"second".as_slice()]);
+            assert_eq!(last, 2);
+            assert!(stall.is_none());
+        }
+    }
+
+    #[test]
+    fn a_slot_its_publisher_never_wrote_stops_holding_up_the_ring() {
+        let r = local_ring();
+        let mut stall = None;
+        let t0 = std::time::Instant::now();
+        unsafe {
+            reserve(r); // and then the publisher dies
+            write_slot(r, b"c", b"after");
+            assert!(read_ring(r, 0, &mut stall, t0).0.is_empty());
+            let soon = t0 + STALL_LIMIT / 2;
+            assert!(read_ring(r, 0, &mut stall, soon).0.is_empty());
+            let (got, last) = read_ring(r, 0, &mut stall, t0 + STALL_LIMIT);
+            assert_eq!(got, [(b"c".to_vec(), b"after".to_vec())]);
+            assert_eq!(last, 2);
+        }
+    }
+
+    #[test]
+    fn a_reader_a_whole_ring_behind_moves_on() {
+        let r = local_ring();
+        let mut stall = None;
+        let now = std::time::Instant::now();
+        unsafe {
+            for i in 0..RING_SLOTS + 5 {
+                write_slot(r, b"c", i.to_string().as_bytes());
+            }
+            let (got, last) = read_ring(r, 0, &mut stall, now);
+            assert_eq!(last, RING_SLOTS + 5);
+            assert_eq!(
+                got.len() as u64,
+                RING_SLOTS,
+                "the oldest are gone, the last ring arrives"
+            );
+            assert_eq!(
+                got.last().unwrap().1,
+                (RING_SLOTS + 4).to_string().into_bytes()
+            );
+        }
     }
 }

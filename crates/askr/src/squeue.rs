@@ -15,7 +15,6 @@
 //! Robustness mirrors the cache: a per-slot spinlock stolen if a holder dies,
 //! and length-clamped reads so a torn write can't cause an out-of-bounds read.
 
-use std::hash::{Hash, Hasher};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -180,10 +179,12 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The queue name's hash, stored in every job and lane. A persisted ring outlives the
+/// binary, so this is written out (`ns::bytes_hash`) rather than left to `DefaultHasher`,
+/// which std may change between releases — and with it, strand every persisted job
+/// under a hash no worker asks for. Same values as before.
 fn hash_q(q: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    q.hash(&mut h);
-    h.finish()
+    crate::ns::bytes_hash(q)
 }
 
 /// Per-queue liveness, as the reporting side sees it.
@@ -449,10 +450,9 @@ fn ring_bytes(slots: usize) -> usize {
 
 /// `/askr.q.` plus sixteen hex digits: 24 bytes, under macOS's 31-byte limit.
 fn shm_name(name: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    name.hash(&mut h);
-    format!("/askr.q.{:016x}", h.finish())
+    // Fixed for the same reason as `hash_q`: a changed hash names another object, and
+    // the persisted ring is not found after an upgrade.
+    format!("/askr.q.{:016x}", crate::ns::str_hash(name))
 }
 
 fn publish(p: *mut libc::c_void, slots: usize) {
