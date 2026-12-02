@@ -69,6 +69,58 @@ pub struct SiteSpec {
     /// This application's name — see [`ServerSection::app_id`].
     #[serde(default)]
     pub app_id: Option<String>,
+    /// This site's HTTP application server, when it isn't PHP — see [`UpstreamSpec`].
+    /// `front` is then not needed.
+    #[serde(default)]
+    pub upstream: Option<UpstreamSpec>,
+    /// Seconds to wait for the upstream's response headers (default 60).
+    #[serde(default)]
+    pub upstream_timeout: Option<u64>,
+    /// Seconds to keep retrying while the upstream refuses connections (default 10).
+    #[serde(default)]
+    pub upstream_retry: Option<u64>,
+}
+
+/// `upstream = "127.0.0.1:8000"`, or several to spread over and fail over between:
+/// `upstream = ["127.0.0.1:8000", "127.0.0.1:8001"]`. Plain-HTTP `host:port` addresses.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum UpstreamSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl UpstreamSpec {
+    fn targets(&self) -> Vec<String> {
+        match self {
+            UpstreamSpec::One(t) => vec![t.clone()],
+            UpstreamSpec::Many(ts) => ts.clone(),
+        }
+    }
+}
+
+/// Resolve an `upstream` and its timing keys into the runtime form. Timing keys without
+/// an `upstream` are an error: they would silently do nothing.
+fn resolve_upstream(
+    spec: Option<&UpstreamSpec>,
+    timeout: Option<u64>,
+    retry: Option<u64>,
+    place: &str,
+) -> Result<Option<std::sync::Arc<crate::server::Upstream>>> {
+    let Some(spec) = spec else {
+        anyhow::ensure!(
+            timeout.is_none() && retry.is_none(),
+            "{place} sets upstream_timeout or upstream_retry but no upstream"
+        );
+        return Ok(None);
+    };
+    let up = crate::server::Upstream::new(
+        &spec.targets(),
+        timeout.unwrap_or(crate::server::proxy_defaults::TIMEOUT),
+        retry.unwrap_or(crate::server::proxy_defaults::RETRY),
+    )
+    .map_err(|e| anyhow::anyhow!("{place}: {e}"))?;
+    Ok(Some(std::sync::Arc::new(up)))
 }
 
 /// A declarative host redirect (e.g. `www.domene.no` → `https://domene.no`). The
@@ -220,6 +272,16 @@ pub struct ServerSection {
     /// anyone could rotate a fake client IP and walk straight past a rate limit.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
+    /// Forward what the docroot doesn't hold to this HTTP server instead of PHP — an
+    /// application that is its own server, such as Laravel Rust. See [`UpstreamSpec`].
+    #[serde(default)]
+    pub upstream: Option<UpstreamSpec>,
+    /// Seconds to wait for the upstream's response headers (default 60).
+    #[serde(default)]
+    pub upstream_timeout: Option<u64>,
+    /// Seconds to keep retrying while the upstream refuses connections (default 10).
+    #[serde(default)]
+    pub upstream_retry: Option<u64>,
     /// A name for this application (`shop`), used instead of its docroot to tell its data
     /// apart from other applications'. The same name is the same application on every
     /// host — which lets the durable SQL backends keep applications apart, as shared
@@ -505,6 +567,9 @@ impl Default for ServerSection {
             front: default_front(),
             traffic_log: None,
             trusted_proxies: Vec::new(),
+            upstream: None,
+            upstream_timeout: None,
+            upstream_retry: None,
             app_id: None,
             workers: default_workers(),
             workers_min: None,
@@ -647,9 +712,17 @@ impl FileConfig {
         let docroot = app_root(&self.server.root, "server.root")?;
 
         let front = PathBuf::from(&self.server.front);
+        let upstream = resolve_upstream(
+            self.server.upstream.as_ref(),
+            self.server.upstream_timeout,
+            self.server.upstream_retry,
+            "[server]",
+        )?;
+        // An upstream serves what the docroot doesn't hold; there is no PHP entry point.
         anyhow::ensure!(
-            docroot.join(&front).is_file(),
-            "front controller not found: {}",
+            upstream.is_some() || docroot.join(&front).is_file(),
+            "front controller not found: {} (or set upstream, if this application is its \
+             own HTTP server)",
             docroot.join(&front).display()
         );
 
@@ -669,12 +742,19 @@ impl FileConfig {
         // per-request mode — in worker mode the booted app is fixed (statics are
         // still served per site).
         let mut sites = Vec::new();
-        for s in &self.site {
+        for (i, s) in self.site.iter().enumerate() {
             let sroot = app_root(&s.root, "site root")?;
             let sfront = PathBuf::from(&s.front);
+            let supstream = resolve_upstream(
+                s.upstream.as_ref(),
+                s.upstream_timeout,
+                s.upstream_retry,
+                &format!("[[site]] #{}", i + 1),
+            )?;
             anyhow::ensure!(
-                sroot.join(&sfront).is_file(),
-                "site front controller not found: {}",
+                supstream.is_some() || sroot.join(&sfront).is_file(),
+                "site front controller not found: {} (or set upstream, if this site's \
+                 application is its own HTTP server)",
                 sroot.join(&sfront).display()
             );
             anyhow::ensure!(!s.hosts.is_empty(), "each [[site]] needs at least one host");
@@ -683,6 +763,7 @@ impl FileConfig {
                 docroot: sroot,
                 front_controller: sfront,
                 app_id: s.app_id.clone(),
+                upstream: supstream,
             });
         }
 
@@ -1016,6 +1097,7 @@ impl FileConfig {
             listen,
             docroot,
             front,
+            upstream,
             sidecar_docroot,
             scheduler_docroot,
             sites,
@@ -1047,6 +1129,7 @@ impl FileConfig {
             listen,
             docroot,
             front,
+            upstream,
             sidecar_docroot,
             scheduler_docroot,
             sites,
@@ -1120,6 +1203,7 @@ impl FileConfig {
                     .filter_map(|p| crate::server::parse_cidr(p))
                     .collect(),
                 app_id: self.server.app_id.clone(),
+                upstream,
             },
             workers,
             workers_min: self.server.workers_min.unwrap_or(workers).max(1),
@@ -1441,8 +1525,10 @@ pub(crate) struct Checked {
     pub listen: SocketAddr,
     /// As configured, made absolute ([`app_root`]); the namespace is a hash of it.
     pub docroot: PathBuf,
-    /// Relative to `docroot`, and known to exist there.
+    /// Relative to `docroot`, and known to exist there — unless `upstream` is set.
     pub front: PathBuf,
+    /// `[server] upstream`, resolved.
+    pub upstream: Option<std::sync::Arc<crate::server::Upstream>>,
     /// The application the queue workers and `[[sidecar]]` commands serve.
     pub sidecar_docroot: PathBuf,
     /// The application the scheduler runs for.

@@ -30,7 +30,10 @@ warning that names it and the key it was probably meant to be — at startup and
 | --- | --- | --- | --- |
 | `listen` | string | `127.0.0.1:8000` | Address to bind. |
 | `root` | path | `public` | Document root (the app's `public/`). |
-| `front` | string | `index.php` | Front controller, relative to `root`. |
+| `front` | string | `index.php` | Front controller, relative to `root`. Not needed with `upstream`. |
+| `upstream` | string or list | — | Forward every request the docroot has no file for to this HTTP server (`"127.0.0.1:8000"`, or a list to spread over and fail over between) instead of running PHP — for an application that is its own server, such as [Laravel Rust](LARAVEL-RUST.md). Plain-HTTP `host:port` only. |
+| `upstream_timeout` | int | `60` | Seconds to wait for the upstream's response headers before answering `504`. |
+| `upstream_retry` | int | `10` | Seconds to keep retrying while the upstream **refuses** connections (it is restarting), before answering `502`. `0` = answer `502` at once. |
 | `app_id` | string | — | A name for this application (`shop`): lowercase letters, digits, `.`, `_`, `-`. Its data is kept apart from other applications' under this name instead of under its docroot, so the same name is the same application on every host and under every path. Needed to keep applications apart in the durable SQL backends; see [Storage backends](STORAGE_BACKEND.md#one-application-per-l2-database). Unset, the docroot names it. |
 | `workers` | string | `auto` | Number of worker processes, or `auto` (= CPU cores). |
 | `max_requests` | int | `0` | Recycle each worker after N requests (`0` = never). |
@@ -233,7 +236,16 @@ hosts = ["annet.no"]
 root  = "/var/www/annet/public"
 front = "index.php"
 app_id = "annet"                     # optional; see [server] app_id
+
+[[site]]
+hosts    = ["app.domene.no"]
+root     = "/var/www/rust-app/public"
+upstream = "127.0.0.1:8000"          # its own HTTP server (Laravel Rust); no front
 ```
+
+A site with `upstream` (and optionally `upstream_timeout` and `upstream_retry`, as in
+[`[server]`](#server)) serves files from its `root` itself and forwards every other request
+to that server instead of running PHP. See [Laravel Rust](LARAVEL-RUST.md).
 
 A site's `app_id` names its application, as `[server] app_id` does for the top level. An
 id names a docroot, so two sites serving one docroot are one application with one name;

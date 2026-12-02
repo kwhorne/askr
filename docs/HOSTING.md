@@ -61,6 +61,18 @@ askr serve --config askr.toml
 PHP apps (WordPress, small Laravel/Symfony sites) on one box. Each request boots the
 matched site's front controller fresh.
 
+**A site that is its own HTTP server** — a [Laravel Rust](LARAVEL-RUST.md) binary, or
+anything else that speaks HTTP/1.1 — takes `upstream` instead of a front controller:
+
+```toml
+[[site]]
+hosts    = ["app.domene.no"]
+root     = "/var/www/rust-app/public"   # served by Askr
+upstream = "127.0.0.1:8000"             # everything else
+```
+
+PHP sites and upstream sites can share one instance, one certificate and one port.
+
 **Worker mode** (a long-lived, booted Octane app) serves **one** app per instance:
 statics are still routed per site, but every dynamic request hits the single booted
 app. For multiple Octane apps today, either run one Askr instance per app, or route

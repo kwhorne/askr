@@ -673,6 +673,9 @@ fn main() -> anyhow::Result<()> {
                         sandbox_write,
                         // Config-file only.
                         trusted_proxies: Vec::new(),
+                        upstream: None,
+                        upstream_timeout: None,
+                        upstream_retry: None,
                         app_id,
                     },
                     worker: config::WorkerSection {
@@ -756,6 +759,7 @@ fn main() -> anyhow::Result<()> {
                     scheduler_docroot: docroot.clone(),
                     docroot,
                     front,
+                    upstream: None,
                     sites: Vec::new(),
                     workers,
                     max_body_size: max_body_size_n,
