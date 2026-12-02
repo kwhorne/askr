@@ -141,6 +141,9 @@ pub struct Config {
     /// Pusher app secret — when set, private/presence subscriptions must carry a
     /// valid HMAC auth signature. When unset, they're accepted (dev).
     pub pusher_secret: Option<String>,
+    /// `[[pusher.app]]`: one Pusher application each, with its own key, secret and
+    /// channels. When set, `pusher_secret` is not.
+    pub pusher_apps: Vec<pusher::PusherApp>,
     /// Access-log destination: a file path, or `-` for stdout. Off if None.
     pub access_log: Option<PathBuf>,
     /// Traffic-log destination for `askr cache-report`: one JSONL line per request
@@ -462,9 +465,13 @@ pub async fn run(
                 last = nl;
                 for (ch, payload) in events {
                     let channel = String::from_utf8_lossy(&ch);
-                    let frame =
-                        Bytes::from(format!("data: {}\n\n", String::from_utf8_lossy(&payload)));
-                    rt2.sse.deliver(&channel, &frame);
+                    // A Pusher event of a [[pusher.app]] never goes to /askr/events, which
+                    // knows no apps — see `pusher::for_sse`.
+                    if let Some(sse) = pusher::for_sse(&payload) {
+                        let frame =
+                            Bytes::from(format!("data: {}\n\n", String::from_utf8_lossy(&sse)));
+                        rt2.sse.deliver(&channel, &frame);
+                    }
                     if rt2.pusher_enabled {
                         rt2.pusher.deliver(&channel, &payload);
                     }
@@ -774,10 +781,17 @@ where
     {
         return Ok(match upgrade::upgrade(&mut req) {
             Ok((resp, fut)) => {
+                // With apps configured, the key in the path picks the app, its secret and
+                // its channels; a key that names none is told so over the socket.
+                let app = pusher::app_by_key(&config.pusher_apps, req.uri().path());
+                let unknown_key = !config.pusher_apps.is_empty() && app.is_none();
                 tokio::spawn(pusher::serve(
                     fut,
                     rt.pusher.clone(),
-                    config.pusher_secret.clone(),
+                    app.map(|a| a.secret.clone())
+                        .or_else(|| config.pusher_secret.clone()),
+                    app.map(|a| a.id.clone()),
+                    unknown_key,
                 ));
                 let (parts, _) = resp.into_parts();
                 Response::from_parts(parts, full(Bytes::new()))
@@ -1193,10 +1207,20 @@ where
             // request must carry Pusher's own signature, which Laravel's broadcaster
             // sends on every call. Without one it is accepted, as subscriptions are —
             // and says so, because here "development mode" means anyone can publish.
-            match &config.pusher_secret {
+            //
+            // With apps configured, the path's id picks the app whose secret and key the
+            // request must carry, and whose channels it publishes into.
+            let app = pusher::app_by_id(&config.pusher_apps, parts.uri.path());
+            if !config.pusher_apps.is_empty() && app.is_none() {
+                let response = text(StatusCode::NOT_FOUND, "askr: no such pusher app");
+                finish(&rt, &response, t_start, 0);
+                return Ok(response);
+            }
+            match app.map(|a| &a.secret).or(config.pusher_secret.as_ref()) {
                 Some(secret) => {
                     if let Err(why) = pusher::verify_trigger(
                         secret,
+                        app.map(|a| a.key.as_str()),
                         parts.uri.path(),
                         parts.uri.query(),
                         &body_bytes,
@@ -1213,12 +1237,26 @@ where
                 }
                 None => pusher::warn_unauthenticated_trigger_once(),
             }
-            let out = pusher::trigger(&body_bytes);
-            let response = Response::builder()
-                .status(StatusCode::OK)
-                .header(hyper::header::CONTENT_TYPE, "application/json")
-                .body(full(Bytes::from(out)))
-                .unwrap();
+            let response = match pusher::trigger(&body_bytes, app.map(|a| a.id.as_str())) {
+                Ok(out) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(hyper::header::CONTENT_TYPE, "application/json")
+                    .body(full(Bytes::from(out)))
+                    .unwrap(),
+                Err(pusher::PublishFailed::TooLarge) => text(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!(
+                        "askr: pusher event too large for the broadcast ring (channel \
+                         names up to {} bytes, events up to {} bytes)",
+                        crate::broadcast::CHAN_MAX,
+                        crate::broadcast::PAYLOAD_MAX
+                    ),
+                ),
+                Err(pusher::PublishFailed::Unavailable) => text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "askr: pusher event could not be published",
+                ),
+            };
             finish(&rt, &response, t_start, 0);
             return Ok(response);
         }

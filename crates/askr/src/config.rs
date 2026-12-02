@@ -556,6 +556,60 @@ pub struct PusherSection {
     /// App secret for verifying private/presence subscription auth. Omit to
     /// accept them without a signature (dev).
     pub secret: Option<String>,
+    /// `[[pusher.app]]`: several Pusher applications on one instance, each with its own
+    /// id, key, secret and channels. Turns the endpoint on; replaces `secret`.
+    #[serde(default)]
+    pub app: Vec<PusherAppSpec>,
+}
+
+/// One `[[pusher.app]]`: the `REVERB_APP_ID`, `REVERB_APP_KEY` and `REVERB_APP_SECRET`
+/// (or `PUSHER_APP_*`) an application is configured with.
+#[derive(Debug, Deserialize, Clone)]
+pub struct PusherAppSpec {
+    pub id: String,
+    pub key: String,
+    pub secret: String,
+}
+
+/// Check `[[pusher.app]]` and turn it into the runtime form. Ids and keys are how
+/// requests find their app, so each must be unique; a top-level `secret` next to apps
+/// would be a second, unscoped way in, so the two are not combined.
+fn resolve_pusher_apps(p: &PusherSection) -> Result<Vec<crate::pusher::PusherApp>> {
+    if p.app.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        p.secret.is_none(),
+        "[pusher] secret and [[pusher.app]] are both set — with apps, each [[pusher.app]] \
+         has its own secret; remove [pusher] secret"
+    );
+    let mut apps: Vec<crate::pusher::PusherApp> = Vec::new();
+    for (i, a) in p.app.iter().enumerate() {
+        let place = format!("[[pusher.app]] #{}", i + 1);
+        for (name, v) in [("id", &a.id), ("key", &a.key), ("secret", &a.secret)] {
+            anyhow::ensure!(!v.trim().is_empty(), "{place} {name} is empty");
+        }
+        anyhow::ensure!(
+            !a.id.contains('/') && !a.key.contains(['/', '?']),
+            "{place}: id and key are path segments and cannot contain '/' or '?'"
+        );
+        anyhow::ensure!(
+            !apps.iter().any(|o| o.id == a.id),
+            "{place}: id {:?} is used by another [[pusher.app]]",
+            a.id
+        );
+        anyhow::ensure!(
+            !apps.iter().any(|o| o.key == a.key),
+            "{place}: key {:?} is used by another [[pusher.app]]",
+            a.key
+        );
+        apps.push(crate::pusher::PusherApp {
+            id: a.id.clone(),
+            key: a.key.clone(),
+            secret: a.secret.clone(),
+        });
+    }
+    Ok(apps)
 }
 
 impl Default for ServerSection {
@@ -1093,11 +1147,13 @@ impl FileConfig {
         if let Some(s) = &self.scheduler.script {
             anyhow::ensure!(s.is_file(), "scheduler.script not found: {}", s.display());
         }
+        let pusher_apps = resolve_pusher_apps(&self.pusher)?;
         Ok(self.assemble(Checked {
             listen,
             docroot,
             front,
             upstream,
+            pusher_apps,
             sidecar_docroot,
             scheduler_docroot,
             sites,
@@ -1130,6 +1186,7 @@ impl FileConfig {
             docroot,
             front,
             upstream,
+            pusher_apps,
             sidecar_docroot,
             scheduler_docroot,
             sites,
@@ -1172,8 +1229,9 @@ impl FileConfig {
                 tls_self_signed,
                 max_body_size,
                 record_dir: self.record.dir,
-                pusher: self.pusher.enabled,
+                pusher: self.pusher.enabled || !pusher_apps.is_empty(),
                 pusher_secret: self.pusher.secret,
+                pusher_apps,
                 access_log: self.server.access_log,
                 traffic_log: self.server.traffic_log,
                 sandbox: self.server.sandbox
@@ -1529,6 +1587,8 @@ pub(crate) struct Checked {
     pub front: PathBuf,
     /// `[server] upstream`, resolved.
     pub upstream: Option<std::sync::Arc<crate::server::Upstream>>,
+    /// `[[pusher.app]]`, checked.
+    pub pusher_apps: Vec<crate::pusher::PusherApp>,
     /// The application the queue workers and `[[sidecar]]` commands serve.
     pub sidecar_docroot: PathBuf,
     /// The application the scheduler runs for.
@@ -1543,6 +1603,31 @@ pub(crate) struct Checked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pusher_of(toml: &str) -> Result<Vec<crate::pusher::PusherApp>> {
+        let cfg = FileConfig::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:1\"\nroot = \".\"\n{toml}"
+        ))?;
+        resolve_pusher_apps(&cfg.pusher)
+    }
+
+    #[test]
+    fn pusher_apps_are_unique_complete_and_alone() {
+        let one = "[[pusher.app]]\nid = \"a\"\nkey = \"ka\"\nsecret = \"sa\"\n";
+        let apps = pusher_of(one).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!((apps[0].id.as_str(), apps[0].key.as_str()), ("a", "ka"));
+        assert!(pusher_of("").unwrap().is_empty());
+
+        let err = |t: &str| pusher_of(t).unwrap_err().to_string();
+        assert!(err(&format!("[pusher]\nsecret = \"x\"\n{one}")).contains("both set"));
+        assert!(err(&format!("{one}{}", one.replace("ka", "kb"))).contains("id \"a\" is used"));
+        assert!(
+            err(&format!("{one}{}", one.replace("\"a\"", "\"b\""))).contains("key \"ka\" is used")
+        );
+        assert!(err(&one.replace("\"sa\"", "\"  \"")).contains("secret is empty"));
+        assert!(err(&one.replace("\"ka\"", "\"k/a\"")).contains("cannot contain"));
+    }
 
     /// A minimal document root so `resolve()` can canonicalise and find a front
     /// controller — validation is what's under test, not the filesystem.

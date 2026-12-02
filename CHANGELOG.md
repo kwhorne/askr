@@ -20,6 +20,22 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
     pause rather than an error.
   - `upstream_timeout` (default 60) bounds the wait for response headers (`504`).
   - A site with `upstream` needs no `index.php`.
+- **`[[pusher.app]]`**: several Pusher apps on one instance, each with its own `id`, `key`,
+  `secret` and channels. The WebSocket finds its app by key, the trigger by id, and an
+  event never crosses to another app's channel of the same name.
+  - A trigger must carry its app's key and signature (`401`); an unknown id is a `404`.
+  - An unknown key on the WebSocket gets Pusher's error `4001`, which tells the client
+    not to reconnect.
+  - Checked end to end with a Laravel Rust app publishing through Askr to `pusher-js`
+    (see [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#broadcasting)).
+
+### Fixed
+
+- **`toOthers()` works.** A trigger's `socket_id` was ignored, so the browser that caused
+  an event got it back too.
+- **An event too large for the broadcast ring is a `413`, not a silent `200`.** The ring
+  holds channel names up to 64 bytes and events up to 3 KB. A trigger over either used to
+  be answered `200` and then dropped, so the application believed it had been delivered.
 
 ## 1.9.8 — 2026-11-09
 

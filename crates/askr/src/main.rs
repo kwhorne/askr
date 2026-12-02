@@ -740,6 +740,8 @@ fn main() -> anyhow::Result<()> {
                     pusher: config::PusherSection {
                         enabled: pusher,
                         secret: pusher_secret.or_else(|| std::env::var("ASKR_PUSHER_SECRET").ok()),
+                        // Config-file only (table-valued).
+                        app: Vec::new(),
                     },
                     sidecar: sidecar
                         .into_iter()
@@ -760,6 +762,7 @@ fn main() -> anyhow::Result<()> {
                     docroot,
                     front,
                     upstream: None,
+                    pusher_apps: Vec::new(),
                     sites: Vec::new(),
                     workers,
                     max_body_size: max_body_size_n,

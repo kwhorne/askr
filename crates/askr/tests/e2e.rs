@@ -4194,3 +4194,275 @@ fn upstream_config_mistakes_are_refused_at_startup() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// --- Pusher apps ----------------------------------------------------------
+
+/// A WebSocket client as small and raw as the HTTP one above: enough of RFC 6455 to
+/// speak Pusher's protocol to Askr (text frames, masked from the client; server frames
+/// unmasked, as the RFC requires).
+struct Ws {
+    sock: TcpStream,
+}
+
+impl Ws {
+    fn connect(port: u16, path: &str) -> Ws {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            sock,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .unwrap();
+        // Byte by byte, so nothing after the handshake is read into a buffer and lost.
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        while !head.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).unwrap();
+            head.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.starts_with("HTTP/1.1 101"), "no upgrade: {head}");
+        Ws { sock }
+    }
+
+    fn send(&mut self, text: &str) {
+        let p = text.as_bytes();
+        let mut f = vec![0x81u8];
+        if p.len() < 126 {
+            f.push(0x80 | p.len() as u8);
+        } else {
+            f.push(0x80 | 126);
+            f.extend_from_slice(&(p.len() as u16).to_be_bytes());
+        }
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        f.extend_from_slice(&mask);
+        f.extend(p.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        self.sock.write_all(&f).unwrap();
+    }
+
+    /// The next text message, `CLOSE <code>` for a close frame, or `None` when nothing
+    /// arrives within `wait`.
+    fn recv(&mut self, wait: Duration) -> Option<String> {
+        self.sock.set_read_timeout(Some(wait)).unwrap();
+        let mut h = [0u8; 2];
+        self.sock.read_exact(&mut h).ok()?;
+        let mut len = (h[1] & 0x7f) as usize;
+        if len == 126 {
+            let mut e = [0u8; 2];
+            self.sock.read_exact(&mut e).ok()?;
+            len = u16::from_be_bytes(e) as usize;
+        } else if len == 127 {
+            let mut e = [0u8; 8];
+            self.sock.read_exact(&mut e).ok()?;
+            len = u64::from_be_bytes(e) as usize;
+        }
+        let mut payload = vec![0u8; len];
+        self.sock.read_exact(&mut payload).ok()?;
+        match h[0] & 0x0f {
+            0x8 => Some(format!(
+                "CLOSE {}",
+                payload
+                    .get(..2)
+                    .map_or(0, |c| u16::from_be_bytes([c[0], c[1]]))
+            )),
+            _ => Some(String::from_utf8_lossy(&payload).into_owned()),
+        }
+    }
+
+    /// Connect, and return the socket with the id Pusher's handshake gave it.
+    fn pusher(port: u16, key: &str) -> (Ws, String) {
+        let mut ws = Ws::connect(port, &format!("/app/{key}?protocol=7&client=js"));
+        let hello = ws
+            .recv(Duration::from_secs(5))
+            .expect("connection_established");
+        let v: serde_json::Value = serde_json::from_str(&hello).unwrap();
+        assert_eq!(v["event"], "pusher:connection_established", "{hello}");
+        let data: serde_json::Value = serde_json::from_str(v["data"].as_str().unwrap()).unwrap();
+        let sid = data["socket_id"].as_str().unwrap().to_string();
+        (ws, sid)
+    }
+
+    fn subscribe(&mut self, channel: &str) {
+        self.send(&format!(
+            r#"{{"event":"pusher:subscribe","data":{{"channel":"{channel}"}}}}"#
+        ));
+        let reply = self.recv(Duration::from_secs(5)).unwrap();
+        assert!(reply.contains("subscription_succeeded"), "{reply}");
+    }
+}
+
+/// A trigger signed the way Pusher's server libraries (and Laravel's, PHP and Rust)
+/// sign one.
+fn trigger(port: u16, id: &str, key: &str, secret: &str, body: &str) -> Resp {
+    use hmac::{Hmac, KeyInit, Mac};
+    use md5::{Digest, Md5};
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let path = format!("/apps/{id}/events");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let query = format!(
+        "auth_key={key}&auth_timestamp={ts}&auth_version=1.0&body_md5={}",
+        hex(&Md5::digest(body.as_bytes()))
+    );
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("POST\n{path}\n{query}").as_bytes());
+    let sig = hex(&mac.finalize().into_bytes());
+    request_with_body(
+        port,
+        "POST",
+        &format!("{path}?{query}&auth_signature={sig}"),
+        &[("Content-Type", "application/json")],
+        body,
+    )
+}
+
+const TWO_APPS: &str = r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "2"
+
+[[pusher.app]]
+id = "shop"
+key = "shop-key"
+secret = "shop-secret"
+
+[[pusher.app]]
+id = "blog"
+key = "blog-key"
+secret = "blog-secret"
+"#;
+
+/// Two applications on one Askr, and Laravel's `toOthers()`: an event reaches the
+/// subscribers of its own app's channel — in every worker — and not the socket that
+/// caused it, nor the same channel name in the other app.
+#[test]
+fn pusher_apps_keep_their_channels_and_their_senders_apart() {
+    let s = Server::start(
+        "pusher-apps",
+        &[("index.php", "<?php echo 'ok';")],
+        TWO_APPS,
+    );
+    // SSE knows no apps, so it must not get an app's events on a same-named channel.
+    let sse = {
+        let port = s.port;
+        std::thread::spawn(move || {
+            let path = "/askr/events?channel=orders";
+            request_timed(port, "GET", path, &[], "", Duration::from_secs(2)).body
+        })
+    };
+    let (mut sender, sender_id) = Ws::pusher(s.port, "shop-key");
+    let (mut other, _) = Ws::pusher(s.port, "shop-key");
+    let (mut blog, _) = Ws::pusher(s.port, "blog-key");
+    for ws in [&mut sender, &mut other, &mut blog] {
+        ws.subscribe("orders");
+    }
+
+    let body = format!(
+        r#"{{"name":"shipped","channels":["orders"],"data":"{{\"id\":7}}","socket_id":"{sender_id}"}}"#
+    );
+    let r = trigger(s.port, "shop", "shop-key", "shop-secret", &body);
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let got = other
+        .recv(Duration::from_secs(3))
+        .expect("the shop subscriber gets it");
+    let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(v["event"], "shipped");
+    assert_eq!(v["channel"], "orders");
+    assert_eq!(v["data"], r#"{"id":7}"#);
+    assert!(
+        !got.contains("_askr"),
+        "bookkeeping leaked to the client: {got}"
+    );
+    assert_eq!(sender.recv(Duration::from_millis(500)), None, "toOthers");
+    assert_eq!(
+        blog.recv(Duration::from_millis(500)),
+        None,
+        "another app's channel"
+    );
+    let sse = sse.join().unwrap();
+    assert!(
+        !sse.contains("shipped"),
+        "an app's event reached SSE: {sse}"
+    );
+
+    // The right signature under the other app's key and id is still the other app.
+    let r = trigger(s.port, "shop", "blog-key", "blog-secret", &body);
+    assert_eq!(r.status, 401, "{}", r.body);
+    let r = trigger(s.port, "nope", "shop-key", "shop-secret", &body);
+    assert_eq!(r.status, 404, "{}", r.body);
+
+    // More than the broadcast ring holds is an error the app sees, not a silent 200.
+    let big = format!(
+        r#"{{"name":"big","channels":["orders"],"data":"{}"}}"#,
+        "x".repeat(4000)
+    );
+    let r = trigger(s.port, "shop", "shop-key", "shop-secret", &big);
+    assert_eq!(r.status, 413, "{}", r.body);
+
+    // A key no app has: Pusher's 4001, which tells pusher-js to stop reconnecting.
+    let mut ws = Ws::connect(s.port, "/app/nope?protocol=7");
+    let err = ws.recv(Duration::from_secs(3)).unwrap();
+    assert!(
+        err.contains("pusher:error") && err.contains("4001"),
+        "{err}"
+    );
+    assert_eq!(
+        ws.recv(Duration::from_secs(3)).as_deref(),
+        Some("CLOSE 4001")
+    );
+}
+
+/// Without `[[pusher.app]]`, a public Pusher event still reaches `/askr/events` in the
+/// shape it always had: the bookkeeping the trigger now records beside it (the socket to
+/// leave out) is not part of it. A private channel stays the WebSocket's alone.
+#[test]
+fn sse_gets_a_pusher_event_as_it_always_did() {
+    let s = Server::start(
+        "pusher-sse",
+        &[("index.php", "<?php echo 'ok';")],
+        r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+
+[pusher]
+enabled = true
+secret = "s3cret"
+"#,
+    );
+    let listen = |channel: &str| {
+        let port = s.port;
+        let path = format!("/askr/events?channel={channel}");
+        std::thread::spawn(move || {
+            request_timed(port, "GET", &path, &[], "", Duration::from_secs(2)).body
+        })
+    };
+    let private = listen("private-orders.7");
+    let public = listen("news");
+    std::thread::sleep(Duration::from_millis(400));
+    for channel in ["private-orders.7", "news"] {
+        let body = format!(r#"{{"name":"e","channels":["{channel}"],"data":"payload-{channel}"}}"#);
+        assert_eq!(trigger(s.port, "1", "any", "s3cret", &body).status, 200);
+    }
+    let private = private.join().unwrap();
+    let public = public.join().unwrap();
+    assert!(
+        private.contains("only available over the WebSocket") && !private.contains("payload-"),
+        "SSE refuses private channels: {private}"
+    );
+    assert!(
+        public.contains("payload-news"),
+        "public events still reach SSE: {public}"
+    );
+    assert!(
+        !public.contains("_askr"),
+        "bookkeeping leaked over SSE: {public}"
+    );
+}

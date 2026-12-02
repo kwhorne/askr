@@ -352,7 +352,32 @@ broadcast ring.
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `enabled` | bool | Turn on the WS endpoint `/app/{key}` + trigger `/apps/{id}/events`. |
-| `secret` | string | App secret to verify private/presence subscription auth (omit = accept, dev). |
+| `secret` | string | App secret to verify private/presence subscription auth (omit = accept, dev). Not with `[[pusher.app]]`. |
+
+#### `[[pusher.app]]`
+
+Several Pusher applications on one instance — one per site, typically — each with its own
+credentials and its own channels. An event published to `orders` in one app never reaches a
+subscriber of `orders` in another. Setting any turns the endpoint on.
+
+```toml
+[[pusher.app]]
+id     = "shop"          # REVERB_APP_ID: the trigger path /apps/{id}/events
+key    = "shop-key"      # REVERB_APP_KEY: the WebSocket path /app/{key}
+secret = "shop-secret"   # REVERB_APP_SECRET: signs triggers and channel auth
+```
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | The app's id. Unique; no `/`. |
+| `key` | string | The app's public key, which the browser connects with. Unique; no `/` or `?`. |
+| `secret` | string | The app's secret. Required. |
+
+With apps configured, a trigger must name a configured `id` (else `404`) and carry that
+app's `key` and signature (else `401`), and a WebSocket must name a configured `key` (else
+Pusher error `4001`, which tells the client not to retry). `[pusher] secret` is then refused:
+it would be a second, unscoped way in. Their events do not reach `/askr/events` (SSE), which
+has no notion of apps.
 
 ### `[record]`
 
