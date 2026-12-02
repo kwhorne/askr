@@ -123,6 +123,48 @@ that arrive in that window and sends them as soon as the new process accepts.
 Replace the binary with `mv`, not `cp`: a running executable can't be overwritten
 ("Text file busy"), but it can be renamed over.
 
+## Broadcasting
+
+Askr can take Reverb's place for a Laravel Rust application. The application publishes
+with Pusher's HTTP API, `POST /apps/{id}/events`, and signs channel authorization with its
+`REVERB_APP_SECRET`. Askr checks both the same way. Give the application its own
+[`[[pusher.app]]`](CONFIGURATION.md#pusherapp):
+
+```toml
+[[pusher.app]]
+id     = "app"
+key    = "app-key"
+secret = "a-long-random-secret"
+```
+
+```dotenv
+BROADCAST_CONNECTION=reverb
+REVERB_APP_ID=app
+REVERB_APP_KEY=app-key
+REVERB_APP_SECRET=a-long-random-secret
+REVERB_HOST=app.example.com   # Askr; the trigger to it is never forwarded upstream
+REVERB_PORT=443
+REVERB_SCHEME=https
+VITE_REVERB_APP_KEY="${REVERB_APP_KEY}"
+VITE_REVERB_HOST="${REVERB_HOST}"
+VITE_REVERB_PORT="${REVERB_PORT}"
+VITE_REVERB_SCHEME="${REVERB_SCHEME}"
+```
+
+The `reverb` Cargo feature and `reverb:start` are not needed. `VITE_REVERB_*` is compiled
+into the JavaScript, so run `npm run build` after setting it.
+
+Checked end to end with `laravel-rust` 0.1.4 and `pusher-js` 8.6:
+
+- a public broadcast reaches the other sockets and not the one that sent it (`to_others()`);
+- a private channel is authorized by the application and verified by Askr;
+- an app with another key gets nothing on a channel of the same name;
+- an event too large for Askr's broadcast ring fails in the application with `413`;
+- an unknown key gets Pusher's error `4001`.
+
+Limits: channel names up to 64 bytes, events up to 3 KB, and no member lists on presence
+channels yet (see [Features](FEATURES.md#limits)).
+
 ## Differences from running the binary directly
 
 - **A file beats a route.** The application tries its routes first and `public/` last.
@@ -134,12 +176,8 @@ Replace the binary with `mv`, not `cp`: a running executable can't be overwritte
 
 ## Not yet
 
-- **Broadcasting through Askr.** In `laravel-rust` 0.1.4 the application publishes with
-  `POST /apps/{id}/events` and Pusher's signature, and signs channel auth the way Askr's
-  [Pusher endpoint](FEATURES.md) checks it. Askr could therefore stand in for Reverb, and
-  with `[pusher]` enabled a Pusher trigger to an upstream site already goes to Askr
-  rather than to the application. This has not been tested end to end with Echo, and one instance has one
-  Pusher secret. Until then, keep Reverb.
+- **Presence members.** Presence channels are authorized, but Askr does not yet track
+  who is in them.
 - **WebSocket passthrough.** `Upgrade` requests are not forwarded to the application.
 - **The response cache** applies to PHP only. Upstream responses are never stored.
 - **HTTPS or Unix-socket upstreams.** The application serves neither.
