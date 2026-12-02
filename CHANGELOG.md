@@ -17,7 +17,8 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   - Responses of a known length are compressed. Event streams pass through unbuffered.
   - A connection the upstream refuses (it is restarting) is retried for
     `upstream_retry` seconds (default 10) before Askr answers `502`, so a restart is a
-    pause rather than an error.
+    pause rather than an error. A `GET` (or other idempotent request) on a pooled
+    connection the upstream has since dropped is sent once more, as nginx does.
   - `upstream_timeout` (default 60) bounds the wait for response headers (`504`).
   - A site with `upstream` needs no `index.php`.
 - **`[[pusher.app]]`**: several Pusher apps on one instance, each with its own `id`, `key`,
@@ -28,6 +29,19 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
     not to reconnect.
   - Checked end to end with a Laravel Rust app publishing through Askr to `pusher-js`
     (see [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#broadcasting)).
+- **`[server.app]` / `[site.app]`**: Askr runs an application that is its own HTTP server
+  (Laravel Rust), with its `queue:work` and `schedule:work`, instead of systemd and cron
+  ([docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#let-askr-run-it)).
+  - A reload (`systemctl reload`, SIGHUP, `POST /api/reload`) runs the `release` commands
+    (`migrate --force`) with the new build, starts it beside the running one, and swaps
+    every worker to it once `/up` answers. The old process drains and the queue workers
+    and scheduler are replaced. No request fails.
+  - A build that fails a release command or never answers `/up` is stopped, and the
+    running one keeps serving. `GET /api/status` reports it under `apps`.
+  - A crash restarts the same build, with a growing delay if it keeps crashing; a stop
+    drains every process.
+  - Each build runs in the release directory `dir` resolved to when it started, so a
+    `current` symlink swap does not move a running build.
 
 ### Fixed
 

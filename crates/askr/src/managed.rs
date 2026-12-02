@@ -1,0 +1,934 @@
+//! Applications that are their own HTTP server — Laravel Rust — run by Askr.
+//!
+//! `[site.app]` (or `[server.app]`) names the application's binary. The master starts it
+//! on a loopback port of its own choosing, waits until `/up` answers, and only then
+//! publishes that port to the web workers through shared memory; the proxy reads it per
+//! request. Nothing in a worker has to be restarted for traffic to move.
+//!
+//! A deploy (SIGHUP, `askr reload`, `POST /api/reload`) starts the new build *beside* the
+//! running one: the `release` commands run first with the new binary, then the new server
+//! starts, and the port is swapped the moment it answers. The old process gets SIGTERM a
+//! second later — Laravel Rust stops accepting and finishes what it has — and SIGKILL only
+//! after `drain`. A build that fails a release command or never answers is stopped, and the
+//! running one keeps serving: a bad deploy never takes traffic.
+//!
+//! `queue:work` and `schedule:work` are supervised and replaced on a deploy the same way;
+//! both finish the work they hold on SIGTERM.
+//!
+//! Every process runs in the application's directory *as it resolved when that
+//! generation started*. With a `current → releases/N` symlink, the old server keeps
+//! reading its own release while the new one reads the next, instead of both following the
+//! link the moment it moves.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Applications one Askr can run: `[server.app]` plus one per `[[site]]`.
+pub const MAX_APPS: usize = 64;
+/// Processes tracked for signalling from a signal handler.
+const MAX_PROCS: usize = 1024;
+
+pub mod defaults {
+    /// Seconds a new build gets to answer `/up`.
+    pub const READY_TIMEOUT: u64 = 30;
+    /// Seconds an old process gets to finish after SIGTERM. Laravel Rust's own
+    /// `SERVER_SHUTDOWN_TIMEOUT` is 20.
+    pub const DRAIN: u64 = 25;
+}
+
+/// Seconds between a swap and the old server's SIGTERM, so a request that read the old
+/// port just before the swap still reaches a server that accepts it.
+const SWAP_GRACE: Duration = Duration::from_secs(1);
+/// A process that ran this long before dying was healthy; its restart delay starts over.
+const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+const DELAY_MAX: Duration = Duration::from_secs(30);
+
+/// One application Askr runs, resolved from the config.
+#[derive(Debug, Clone)]
+pub struct App {
+    /// For logs and the status document: the site's first host, or `server`.
+    pub name: String,
+    /// Its port's index in the shared table.
+    pub slot: usize,
+    /// The binary, relative to `dir` unless absolute.
+    pub command: PathBuf,
+    /// The application's base path, as configured (not resolved: see the module docs).
+    pub dir: PathBuf,
+    /// `queue:work` processes.
+    pub queue: usize,
+    /// Run one `schedule:work`.
+    pub schedule: bool,
+    pub env: Vec<(String, String)>,
+    /// Commands run with the new binary before it serves, e.g. `["migrate", "--force"]`.
+    pub release: Vec<Vec<String>>,
+    pub ready_timeout: Duration,
+    pub drain: Duration,
+    /// `Host` for the `/up` probe, so the application's trusted-host check is satisfied.
+    pub probe_host: String,
+}
+
+// --- the port table, shared with the web workers --------------------------------------
+
+type Ports = [AtomicU32; MAX_APPS];
+static PORTS: AtomicPtr<Ports> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Map the port table. In the master, before the first fork, so every worker shares it.
+pub fn init() {
+    if !PORTS.load(Ordering::SeqCst).is_null() {
+        return;
+    }
+    // SAFETY: an anonymous shared mapping, zero-filled; all-zero is a valid table
+    // (no application running).
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<Ports>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        tracing::error!("managed apps: mmap failed; their sites will answer 503");
+        return;
+    }
+    PORTS.store(p as *mut Ports, Ordering::SeqCst);
+}
+
+/// The port the application in `slot` serves on now, or 0 while none does.
+pub fn port(slot: usize) -> u16 {
+    let p = PORTS.load(Ordering::Acquire);
+    if p.is_null() || slot >= MAX_APPS {
+        return 0;
+    }
+    // SAFETY: mapped once and never unmapped.
+    unsafe { (*p)[slot].load(Ordering::Acquire) as u16 }
+}
+
+fn publish(slot: usize, port: u16) {
+    let p = PORTS.load(Ordering::Acquire);
+    if !p.is_null() && slot < MAX_APPS {
+        // SAFETY: as above.
+        unsafe { (*p)[slot].store(u32::from(port), Ordering::Release) };
+    }
+}
+
+// --- signal-safe bookkeeping ------------------------------------------------------------
+
+static PIDS: [AtomicI32; MAX_PROCS] = [const { AtomicI32::new(0) }; MAX_PROCS];
+static DEPLOY: AtomicBool = AtomicBool::new(false);
+
+fn track(pid: i32) {
+    for p in PIDS.iter() {
+        if p.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn untrack(pid: i32) {
+    for p in PIDS.iter() {
+        if p.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Signal every process Askr started for an application. Async-signal-safe: the
+/// shutdown handler calls it.
+pub fn signal_all(sig: libc::c_int) {
+    for p in PIDS.iter() {
+        let pid = p.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+}
+
+/// Ask for a deploy of every application. Async-signal-safe: the SIGHUP handler calls it.
+pub fn request_deploy() {
+    DEPLOY.store(true, Ordering::SeqCst);
+}
+
+// --- status, for the admin plane ----------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Status {
+    pub name: String,
+    /// `serving`, `starting` (nothing serves yet) or `down` (waiting to retry).
+    pub state: &'static str,
+    pub pid: Option<i32>,
+    pub port: Option<u16>,
+    /// How many builds have served since Askr started; 1 is the first.
+    pub generation: u64,
+    pub uptime_secs: Option<u64>,
+    /// Times the server died without being asked to.
+    pub restarts: u64,
+    /// A deploy in progress: `release` or `starting`.
+    pub deploying: Option<&'static str>,
+    pub queue_workers: usize,
+    pub scheduler: bool,
+    /// Why the last start or deploy failed. Cleared by the next one that serves.
+    pub last_error: Option<String>,
+}
+
+static STATUS: Mutex<Vec<Status>> = Mutex::new(Vec::new());
+
+/// What every application is doing, as of the master's last pass.
+pub fn status() -> Vec<Status> {
+    STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+// --- the supervisor's side --------------------------------------------------------------
+
+/// What a rollout is for. A crash restart skips `release`: the code did not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Boot,
+    Deploy,
+    Crash,
+}
+
+const PROBING: u8 = 0;
+const READY: u8 = 1;
+const CANCELLED: u8 = 2;
+
+enum Step {
+    Release {
+        pid: i32,
+        idx: usize,
+    },
+    Starting {
+        pid: i32,
+        port: u16,
+        probe: Arc<AtomicU8>,
+        deadline: Instant,
+    },
+}
+
+struct Rollout {
+    why: Why,
+    dir: PathBuf,
+    step: Step,
+}
+
+struct Web {
+    pid: i32,
+    port: u16,
+    since: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Queue,
+    Schedule,
+}
+
+impl Role {
+    fn command(self) -> &'static str {
+        match self {
+            Role::Queue => "queue:work",
+            Role::Schedule => "schedule:work",
+        }
+    }
+}
+
+struct Worker {
+    role: Role,
+    pid: i32,
+    since: Instant,
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+struct Draining {
+    pid: i32,
+    term_at: Option<Instant>,
+    kill_at: Instant,
+}
+
+struct Running {
+    app: App,
+    live: Option<Web>,
+    /// The directory the live generation runs in; its workers run there too.
+    live_dir: Option<PathBuf>,
+    rollout: Option<Rollout>,
+    /// A deploy asked for while a rollout was running: start it when that one ends.
+    again: bool,
+    workers: Vec<Worker>,
+    draining: Vec<Draining>,
+    generation: u64,
+    restarts: u64,
+    retry: Option<(Instant, Why)>,
+    delay: Duration,
+    last_error: Option<String>,
+}
+
+/// Runs the applications. Owned and driven by the master's supervision loop: `boot`
+/// once, `tick` every pass, `reaped` for every exited child that is not a web worker.
+pub struct Manager {
+    apps: Vec<Running>,
+    stopping: bool,
+}
+
+impl Manager {
+    pub fn new(apps: Vec<App>) -> Manager {
+        let apps = apps
+            .into_iter()
+            .map(|app| {
+                let mut workers: Vec<Worker> =
+                    (0..app.queue).map(|_| Worker::new(Role::Queue)).collect();
+                if app.schedule {
+                    workers.push(Worker::new(Role::Schedule));
+                }
+                Running {
+                    app,
+                    live: None,
+                    live_dir: None,
+                    rollout: None,
+                    again: false,
+                    workers,
+                    draining: Vec::new(),
+                    generation: 0,
+                    restarts: 0,
+                    retry: None,
+                    delay: Duration::from_secs(1),
+                    last_error: None,
+                }
+            })
+            .collect();
+        Manager {
+            apps,
+            stopping: false,
+        }
+    }
+
+    pub fn boot(&mut self) {
+        for r in &mut self.apps {
+            r.begin(Why::Boot);
+        }
+        self.publish_status();
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// Every process Askr started for an application has exited.
+    pub fn idle(&self) -> bool {
+        PIDS.iter().all(|p| p.load(Ordering::SeqCst) == 0)
+    }
+
+    /// A child the master reaped that is not a web worker. Returns whether it was ours.
+    pub fn reaped(&mut self, pid: i32, status: libc::c_int) -> bool {
+        let stopping = self.stopping;
+        let ours = self
+            .apps
+            .iter_mut()
+            .any(|r| r.reaped(pid, status, stopping));
+        if ours {
+            untrack(pid);
+            self.publish_status();
+        }
+        ours
+    }
+
+    pub fn tick(&mut self) {
+        if !self.stopping && DEPLOY.swap(false, Ordering::SeqCst) {
+            for r in &mut self.apps {
+                r.begin(Why::Deploy);
+            }
+        }
+        let stopping = self.stopping;
+        for r in &mut self.apps {
+            r.tick(stopping);
+        }
+        self.publish_status();
+    }
+
+    /// SIGTERM everything, let it drain, SIGKILL what outlives `drain`.
+    pub fn shutdown(&mut self) {
+        self.stopping = true;
+        for r in &mut self.apps {
+            r.shutdown();
+        }
+    }
+
+    fn publish_status(&self) {
+        let now = Instant::now();
+        let doc = self
+            .apps
+            .iter()
+            .map(|r| Status {
+                name: r.app.name.clone(),
+                state: if r.live.is_some() {
+                    "serving"
+                } else if r.rollout.is_some() {
+                    "starting"
+                } else {
+                    "down"
+                },
+                pid: r.live.as_ref().map(|w| w.pid),
+                port: r.live.as_ref().map(|w| w.port),
+                generation: r.generation,
+                uptime_secs: r
+                    .live
+                    .as_ref()
+                    .map(|w| now.duration_since(w.since).as_secs()),
+                restarts: r.restarts,
+                deploying: match &r.rollout {
+                    Some(Rollout {
+                        why: Why::Crash, ..
+                    })
+                    | None => None,
+                    Some(Rollout {
+                        step: Step::Release { .. },
+                        ..
+                    }) => Some("release"),
+                    Some(Rollout {
+                        step: Step::Starting { .. },
+                        ..
+                    }) => Some("starting"),
+                },
+                queue_workers: r
+                    .workers
+                    .iter()
+                    .filter(|w| w.role == Role::Queue && w.pid > 0)
+                    .count(),
+                scheduler: r
+                    .workers
+                    .iter()
+                    .any(|w| w.role == Role::Schedule && w.pid > 0),
+                last_error: r.last_error.clone(),
+            })
+            .collect();
+        if let Ok(mut s) = STATUS.lock() {
+            *s = doc;
+        }
+    }
+}
+
+impl Worker {
+    fn new(role: Role) -> Worker {
+        Worker {
+            role,
+            pid: 0,
+            since: Instant::now(),
+            retry_at: None,
+            delay: Duration::from_secs(1),
+        }
+    }
+}
+
+impl Running {
+    /// Start a rollout: release commands (unless restarting after a crash), then a new
+    /// server beside whatever serves now.
+    fn begin(&mut self, why: Why) {
+        if self.rollout.is_some() {
+            // Never cut a release command short — a migration killed halfway is worse
+            // than a deploy that waits. The newest code is picked up when this one ends.
+            if why == Why::Deploy {
+                self.again = true;
+            }
+            return;
+        }
+        self.retry = None;
+        // A crash restart brings back the build that crashed. Following `current` here
+        // would start a release nobody deployed — whose `release` commands never ran.
+        let resolved = match (&self.live_dir, why) {
+            (Some(d), Why::Crash) => Ok(d.clone()),
+            _ => std::fs::canonicalize(&self.app.dir),
+        };
+        let dir = match resolved {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = format!("{}: {e}", self.app.dir.display());
+                return self.fail(msg);
+            }
+        };
+        if why != Why::Crash && !self.app.release.is_empty() {
+            self.release(why, dir, 0);
+        } else {
+            self.start(why, dir);
+        }
+    }
+
+    fn release(&mut self, why: Why, dir: PathBuf, idx: usize) {
+        let args = self.app.release[idx].clone();
+        tracing::info!(app = %self.app.name, dir = %dir.display(), command = %args.join(" "),
+            "release command starting");
+        match spawn(&self.app, &dir, &args, None) {
+            Ok(pid) => {
+                self.rollout = Some(Rollout {
+                    why,
+                    dir,
+                    step: Step::Release { pid, idx },
+                })
+            }
+            Err(e) => {
+                let msg = format!("release `{}` could not start: {e}", args.join(" "));
+                self.fail(msg)
+            }
+        }
+    }
+
+    fn start(&mut self, why: Why, dir: PathBuf) {
+        let port = match free_port() {
+            Ok(p) => p,
+            Err(e) => return self.fail(format!("no free loopback port: {e}")),
+        };
+        match spawn(&self.app, &dir, &[], Some(port)) {
+            Ok(pid) => {
+                tracing::info!(app = %self.app.name, pid, port, dir = %dir.display(),
+                    "starting; waiting for /up");
+                let probe = Arc::new(AtomicU8::new(PROBING));
+                let deadline = Instant::now() + self.app.ready_timeout;
+                spawn_probe(port, self.app.probe_host.clone(), probe.clone(), deadline);
+                self.rollout = Some(Rollout {
+                    why,
+                    dir,
+                    step: Step::Starting {
+                        pid,
+                        port,
+                        probe,
+                        deadline,
+                    },
+                });
+            }
+            Err(e) => {
+                let msg = format!("{} could not start: {e}", self.app.command.display());
+                self.fail(msg)
+            }
+        }
+    }
+
+    /// A rollout failed. With a server still live, that is the end of it: the running
+    /// build keeps serving. With none, try again after a growing delay.
+    fn fail(&mut self, msg: String) {
+        self.rollout = None;
+        if self.live.is_some() {
+            tracing::error!(app = %self.app.name, error = %msg,
+                "deploy failed — the running version keeps serving. Fix the build and \
+                 reload again.");
+        } else {
+            tracing::error!(app = %self.app.name, error = %msg, retry_in = ?self.delay,
+                "could not start the application; retrying");
+            // With a build that served before — it crashed while this deploy ran — bring
+            // that one back, not the build that just failed. Only at boot is there none.
+            let again_why = if self.live_dir.is_some() {
+                Why::Crash
+            } else {
+                Why::Boot
+            };
+            self.retry = Some((Instant::now() + self.delay, again_why));
+            self.delay = (self.delay * 2).min(DELAY_MAX);
+        }
+        self.last_error = Some(msg);
+        self.deploy_again();
+    }
+
+    fn deploy_again(&mut self) {
+        if self.again && self.rollout.is_none() {
+            self.again = false;
+            self.begin(Why::Deploy);
+        }
+    }
+
+    /// The new server answered `/up`: send traffic to it, and retire the old one.
+    fn swap(&mut self, why: Why, dir: PathBuf, pid: i32, port: u16) {
+        let now = Instant::now();
+        publish(self.app.slot, port);
+        self.generation += 1;
+        tracing::info!(app = %self.app.name, pid, port, generation = self.generation,
+            "serving");
+        if let Some(old) = self.live.replace(Web {
+            pid,
+            port,
+            since: now,
+        }) {
+            self.draining.push(Draining {
+                pid: old.pid,
+                term_at: Some(now + SWAP_GRACE),
+                kill_at: now + SWAP_GRACE + self.app.drain,
+            });
+        }
+        self.live_dir = Some(dir);
+        self.rollout = None;
+        self.last_error = None;
+        // A crash restart is the same code: the queue and the scheduler carry on, on
+        // their own restart timers. Any other start brings them up — or replaces them —
+        // on the new build.
+        if why != Why::Crash {
+            for w in &mut self.workers {
+                if w.pid > 0 {
+                    self.draining.push(Draining {
+                        pid: w.pid,
+                        term_at: Some(now),
+                        kill_at: now + self.app.drain,
+                    });
+                    w.pid = 0;
+                }
+                w.retry_at = Some(now);
+                w.delay = Duration::from_secs(1);
+            }
+        }
+        self.deploy_again();
+    }
+
+    fn reaped(&mut self, pid: i32, status: libc::c_int, stopping: bool) -> bool {
+        let now = Instant::now();
+        if let Some(i) = self.draining.iter().position(|d| d.pid == pid) {
+            self.draining.swap_remove(i);
+            return true;
+        }
+        if let Some(r) = &self.rollout {
+            match r.step {
+                Step::Release { pid: p, idx } if p == pid => {
+                    let (why, dir) = (r.why, r.dir.clone());
+                    if stopping {
+                        self.rollout = None;
+                    } else if exited_ok(status) {
+                        if idx + 1 < self.app.release.len() {
+                            self.release(why, dir, idx + 1);
+                        } else {
+                            self.start(why, dir);
+                        }
+                    } else {
+                        let msg = format!(
+                            "release `{}` failed ({})",
+                            self.app.release[idx].join(" "),
+                            describe(status)
+                        );
+                        self.fail(msg);
+                    }
+                    return true;
+                }
+                Step::Starting {
+                    pid: p, ref probe, ..
+                } if p == pid => {
+                    probe.store(CANCELLED, Ordering::SeqCst);
+                    if stopping {
+                        self.rollout = None;
+                    } else {
+                        let msg = format!("exited before /up answered ({})", describe(status));
+                        self.fail(msg);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.live.as_ref().is_some_and(|w| w.pid == pid) {
+            let web = self.live.take().expect("checked");
+            if stopping {
+                return true;
+            }
+            publish(self.app.slot, 0);
+            self.restarts += 1;
+            let lived = now.duration_since(web.since);
+            if lived >= HEALTHY_AFTER {
+                self.delay = Duration::from_secs(1);
+            }
+            tracing::error!(app = %self.app.name, pid, status = %describe(status),
+                lived_secs = lived.as_secs(), "application server died; restarting");
+            self.last_error = Some(format!("server died ({})", describe(status)));
+            // A deploy already starting a new server will serve soon enough.
+            if self.rollout.is_none() {
+                if lived >= HEALTHY_AFTER {
+                    self.begin(Why::Crash);
+                } else {
+                    self.retry = Some((now + self.delay, Why::Crash));
+                    self.delay = (self.delay * 2).min(DELAY_MAX);
+                }
+            }
+            return true;
+        }
+        if let Some(w) = self.workers.iter_mut().find(|w| w.pid == pid) {
+            w.pid = 0;
+            if stopping {
+                return true;
+            }
+            let lived = now.duration_since(w.since);
+            if lived >= HEALTHY_AFTER {
+                w.delay = Duration::from_secs(1);
+            }
+            tracing::warn!(app = %self.app.name, pid, command = w.role.command(),
+                status = %describe(status), retry_in = ?w.delay, "exited; restarting");
+            w.retry_at = Some(now + w.delay);
+            w.delay = (w.delay * 2).min(DELAY_MAX);
+            return true;
+        }
+        false
+    }
+
+    fn tick(&mut self, stopping: bool) {
+        let now = Instant::now();
+        for d in &mut self.draining {
+            if d.term_at.is_some_and(|t| now >= t) {
+                d.term_at = None;
+                unsafe { libc::kill(d.pid, libc::SIGTERM) };
+            }
+            if now >= d.kill_at {
+                tracing::warn!(app = %self.app.name, pid = d.pid,
+                    "still running after drain; killing");
+                unsafe { libc::kill(d.pid, libc::SIGKILL) };
+                // Reaped later; don't kill again every pass.
+                d.kill_at = now + Duration::from_secs(3600);
+            }
+        }
+        if stopping {
+            return;
+        }
+
+        if let Some(Rollout {
+            why,
+            dir,
+            step:
+                Step::Starting {
+                    pid,
+                    port,
+                    probe,
+                    deadline,
+                },
+        }) = &self.rollout
+        {
+            let (why, dir, pid, port) = (*why, dir.clone(), *pid, *port);
+            if probe.load(Ordering::SeqCst) == READY {
+                self.swap(why, dir, pid, port);
+            } else if now >= *deadline {
+                probe.store(CANCELLED, Ordering::SeqCst);
+                self.draining.push(Draining {
+                    pid,
+                    term_at: Some(now),
+                    kill_at: now + Duration::from_secs(5),
+                });
+                let msg = format!(
+                    "did not answer /up within {}s",
+                    self.app.ready_timeout.as_secs()
+                );
+                self.fail(msg);
+            }
+        }
+
+        if let Some((at, why)) = self.retry {
+            if now >= at && self.rollout.is_none() && self.live.is_none() {
+                self.begin(why);
+            }
+        }
+
+        if let (Some(_), Some(dir)) = (&self.live, &self.live_dir) {
+            for w in &mut self.workers {
+                if w.pid == 0 && w.retry_at.is_some_and(|t| now >= t) {
+                    w.retry_at = None;
+                    let args = [w.role.command().to_string()];
+                    match spawn(&self.app, dir, &args, None) {
+                        Ok(pid) => {
+                            w.pid = pid;
+                            w.since = now;
+                            tracing::info!(app = %self.app.name, pid, command = w.role.command(),
+                                "started");
+                        }
+                        Err(e) => {
+                            tracing::error!(app = %self.app.name, command = w.role.command(),
+                                error = %e, "could not start");
+                            w.retry_at = Some(now + w.delay);
+                            w.delay = (w.delay * 2).min(DELAY_MAX);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let now = Instant::now();
+        let kill_at = now + self.app.drain;
+        let mut pids: Vec<i32> = Vec::new();
+        if let Some(r) = self.rollout.take() {
+            match r.step {
+                Step::Release { pid, .. } => pids.push(pid),
+                Step::Starting { pid, probe, .. } => {
+                    probe.store(CANCELLED, Ordering::SeqCst);
+                    pids.push(pid);
+                }
+            }
+        }
+        if let Some(w) = &self.live {
+            pids.push(w.pid);
+        }
+        for w in &mut self.workers {
+            if w.pid > 0 {
+                pids.push(w.pid);
+                w.pid = 0;
+            }
+        }
+        publish(self.app.slot, 0);
+        self.live = None;
+        for pid in pids {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            self.draining.push(Draining {
+                pid,
+                term_at: None,
+                kill_at,
+            });
+        }
+        for d in &mut self.draining {
+            d.kill_at = d.kill_at.min(kill_at);
+        }
+    }
+}
+
+/// A loopback port nothing holds right now. The application binds it itself — Laravel
+/// Rust takes an address, not a socket — so another process could take it in between;
+/// then `/up` never answers from *this* application, the start fails, and the next try
+/// picks another port.
+fn free_port() -> std::io::Result<u16> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port())
+}
+
+/// Start one of the application's processes in `dir`. `port` makes it the HTTP server.
+fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new(dir.join(&app.command));
+    c.args(args)
+        .current_dir(dir)
+        .env("APP_BASE_PATH", dir)
+        .stdin(std::process::Stdio::null())
+        // Its own process group: Ctrl+C in a terminal reaches Askr, which then drains
+        // the application in order, rather than every process at once.
+        .process_group(0);
+    for (k, v) in &app.env {
+        c.env(k, v);
+    }
+    if let Some(p) = port {
+        c.env("SERVER_HOST", "127.0.0.1")
+            .env("SERVER_PORT", p.to_string());
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl is async-signal-safe. If the master dies without its shutdown path
+    // (SIGKILL, OOM), the application is told to stop instead of holding its port forever.
+    unsafe {
+        c.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let child = c.spawn()?;
+    let pid = child.id() as i32;
+    track(pid);
+    // The master's waitpid loop reaps it; the handle owns nothing that needs closing.
+    drop(child);
+    Ok(pid)
+}
+
+/// Ask `/up` until it answers below 500, the deadline passes, or the master cancels.
+/// Any answer below 500 means the server is up and routing: a 404 (no `/up` route) or a
+/// 400 from a trusted-host check is the application speaking, not a failure to start.
+fn spawn_probe(port: u16, host: String, flag: Arc<AtomicU8>, deadline: Instant) {
+    let spawned = std::thread::Builder::new()
+        .name("askr-app-probe".into())
+        .spawn(move || {
+            while flag.load(Ordering::SeqCst) == PROBING && Instant::now() < deadline {
+                if let Some(status) = probe_once(port, &host) {
+                    if status < 500 {
+                        if status != 200 {
+                            tracing::info!(port, status, "/up answered {status}; taking it as up");
+                        }
+                        let _ = flag.compare_exchange(
+                            PROBING,
+                            READY,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "could not start the /up probe");
+    }
+}
+
+fn probe_once(port: u16, host: &str) -> Option<u16> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    write!(
+        s,
+        "GET /up HTTP/1.1\r\nHost: {host}\r\nUser-Agent: askr\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut buf = [0u8; 32];
+    let mut n = 0;
+    while n < 12 {
+        match s.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    parse_status(&buf[..n])
+}
+
+fn parse_status(head: &[u8]) -> Option<u16> {
+    let line = std::str::from_utf8(head).ok()?;
+    let rest = line.strip_prefix("HTTP/1.")?;
+    rest.get(2..5)?.parse().ok()
+}
+
+fn exited_ok(status: libc::c_int) -> bool {
+    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
+fn describe(status: libc::c_int) -> String {
+    if libc::WIFEXITED(status) {
+        format!("exit {}", libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        format!("signal {}", libc::WTERMSIG(status))
+    } else {
+        format!("status {status}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_status_line_is_read_from_the_first_bytes() {
+        assert_eq!(parse_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(parse_status(b"HTTP/1.0 503 Service"), Some(503));
+        assert_eq!(parse_status(b"HTTP/1.1 4"), None);
+        assert_eq!(parse_status(b"SSH-2.0-OpenSSH"), None);
+    }
+
+    #[test]
+    fn exit_statuses_are_described_as_a_person_reads_them() {
+        // Encoded as waitpid reports them.
+        assert_eq!(describe(1 << 8), "exit 1");
+        assert!(exited_ok(0));
+        assert!(!exited_ok(1 << 8));
+        assert_eq!(describe(libc::SIGKILL), "signal 9");
+    }
+
+    #[test]
+    fn a_tracked_pid_is_signalled_until_it_is_reaped() {
+        track(-12345);
+        assert!(PIDS.iter().any(|p| p.load(Ordering::SeqCst) == -12345));
+        untrack(-12345);
+        assert!(!PIDS.iter().any(|p| p.load(Ordering::SeqCst) == -12345));
+    }
+}

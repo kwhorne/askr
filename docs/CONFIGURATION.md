@@ -34,6 +34,7 @@ warning that names it and the key it was probably meant to be — at startup and
 | `upstream` | string or list | — | Forward every request the docroot has no file for to this HTTP server (`"127.0.0.1:8000"`, or a list to spread over and fail over between) instead of running PHP — for an application that is its own server, such as [Laravel Rust](LARAVEL-RUST.md). Plain-HTTP `host:port` only. |
 | `upstream_timeout` | int | `60` | Seconds to wait for the upstream's response headers before answering `504`. |
 | `upstream_retry` | int | `10` | Seconds to keep retrying while the upstream **refuses** connections (it is restarting), before answering `502`. `0` = answer `502` at once. |
+| `[server.app]` | table | — | An application that is its own HTTP server, run by Askr: started on a port of Askr's choosing, deployed beside the running build on a reload and swapped to once `/up` answers, with its `queue:work` and `schedule:work`. Instead of `upstream`. Keys: `command`, `dir`, `queue`, `schedule`, `release`, `env`, `ready_timeout`, `drain` — see [Laravel Rust](LARAVEL-RUST.md#let-askr-run-it). |
 | `app_id` | string | — | A name for this application (`shop`): lowercase letters, digits, `.`, `_`, `-`. Its data is kept apart from other applications' under this name instead of under its docroot, so the same name is the same application on every host and under every path. Needed to keep applications apart in the durable SQL backends; see [Storage backends](STORAGE_BACKEND.md#one-application-per-l2-database). Unset, the docroot names it. |
 | `workers` | string | `auto` | Number of worker processes, or `auto` (= CPU cores). |
 | `max_requests` | int | `0` | Recycle each worker after N requests (`0` = never). |
@@ -245,7 +246,22 @@ upstream = "127.0.0.1:8000"          # its own HTTP server (Laravel Rust); no fr
 
 A site with `upstream` (and optionally `upstream_timeout` and `upstream_retry`, as in
 [`[server]`](#server)) serves files from its `root` itself and forwards every other request
-to that server instead of running PHP. See [Laravel Rust](LARAVEL-RUST.md).
+to that server instead of running PHP. A site with a `[site.app]` table under it does the
+same with an application Askr runs and deploys itself:
+
+```toml
+[[site]]
+hosts = ["app.domene.no"]
+root  = "/var/www/rust-app/current/public"
+
+[site.app]
+command  = "app"                     # relative to the directory above root
+queue    = 1
+schedule = true
+release  = ["migrate --force"]
+```
+
+See [Laravel Rust](LARAVEL-RUST.md#let-askr-run-it).
 
 A site's `app_id` names its application, as `[server] app_id` does for the top level. An
 id names a docroot, so two sites serving one docroot are one application with one name;
