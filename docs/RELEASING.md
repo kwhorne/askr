@@ -81,7 +81,7 @@ Both were found the first time the scan ran.
 
 Move `## Unreleased` to `## <version> — <date>` and add a short lede saying what the
 release is *for*. Entries explain the problem before the solution, and say what was
-actually verified — "verified against a real Laravel 12 app" is worth more than a
+actually verified — "verified against a real Laravel 13 app" is worth more than a
 feature list.
 
 ## 4. Update the upgrade guide
@@ -140,7 +140,7 @@ done
 Green is a claim; these are facts.
 
 ```bash
-scripts/verify-release.sh "v$V" --laravel ~/code/laravel12
+scripts/verify-release.sh "v$V" --laravel ~/code/laravel13
 ```
 
 One command for what used to be a page of steps: the release has its 12 assets; every
