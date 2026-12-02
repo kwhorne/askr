@@ -465,6 +465,42 @@ Point Laravel's `pusher` driver at Askr (matching key/secret) and Echo just work
 
 Without a secret configured, private/presence subscriptions are accepted (dev).
 
+### Several apps on one Askr
+
+`[pusher] secret` is one app: every key and id is accepted, and every channel is shared.
+For more than one application — PHP sites and [Laravel Rust](LARAVEL-RUST.md) binaries
+alike — give each its own [`[[pusher.app]]`](CONFIGURATION.md#pusherapp):
+
+```toml
+[[pusher.app]]
+id = "shop"
+key = "shop-key"
+secret = "shop-secret"
+
+[[pusher.app]]
+id = "blog"
+key = "blog-key"
+secret = "blog-secret"
+```
+
+Each app's `REVERB_APP_ID`/`KEY`/`SECRET` are its entry's. The browser's key picks the app
+on connect, the trigger's id picks it on publish, and each app's channels are its own.
+
+### `toOthers()`
+
+A trigger that carries a `socket_id` — Laravel's `broadcast(...)->toOthers()`, Laravel
+Rust's `.to_others()` — is not delivered back to that socket, in whichever worker it is
+connected to.
+
+### Limits
+
+The shared-memory broadcast ring holds channel names up to 64 bytes and events (name and
+data, as JSON) up to 3 KB. A trigger over either is refused with `413`, so the
+application's broadcast fails visibly. Earlier releases answered `200` and dropped the
+event. Presence channels are verified like private ones, but Askr does not track
+members yet: `subscription_succeeded` reports none, and there are no `member_added` or
+`member_removed` events.
+
 ## 4. `askr_defer()` — work after the response is sent
 
 ```php

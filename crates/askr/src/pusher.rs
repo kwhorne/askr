@@ -27,6 +27,33 @@ use tokio::sync::mpsc;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// One Pusher application: `[[pusher.app]]`. Clients find it by `key` (the WebSocket
+/// path `/app/{key}`), servers by `id` (the trigger path `/apps/{id}/events`), and both
+/// prove themselves with `secret`. Each app has its own channels: an event published to
+/// `orders` in one never reaches a subscriber of `orders` in another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PusherApp {
+    pub id: String,
+    pub key: String,
+    pub secret: String,
+}
+
+/// The app a WebSocket path names, when apps are configured.
+pub fn app_by_key<'a>(apps: &'a [PusherApp], path: &str) -> Option<&'a PusherApp> {
+    let key = path.strip_prefix("/app/")?.split(['/', '?']).next()?;
+    apps.iter().find(|a| a.key == key)
+}
+
+/// The app a trigger path (`/apps/{id}/events`) names, when apps are configured.
+pub fn app_by_id<'a>(apps: &'a [PusherApp], path: &str) -> Option<&'a PusherApp> {
+    let id = path.strip_prefix("/apps/")?.strip_suffix("/events")?;
+    apps.iter().find(|a| a.id == id)
+}
+
+/// The key under which a trigger marks what it published to the broadcast ring, so the
+/// ring's other readers can tell a Pusher event from an `askr_broadcast()` one.
+const ORIGIN: &str = "_askr_pusher";
+
 /// Constant-time equality for two byte strings.
 ///
 /// A signature compared with `==` (or `eq_ignore_ascii_case`) returns at the first
@@ -90,6 +117,8 @@ pub enum TriggerRejected {
     StaleTimestamp,
     /// The HMAC does not verify against the configured secret.
     BadSignature,
+    /// `auth_key` is not the key of the app the path names.
+    WrongKey,
 }
 
 impl std::fmt::Display for TriggerRejected {
@@ -101,6 +130,7 @@ impl std::fmt::Display for TriggerRejected {
             TriggerRejected::BodyMismatch => "body_md5 does not match the request body",
             TriggerRejected::StaleTimestamp => "auth_timestamp is outside the allowed window",
             TriggerRejected::BadSignature => "auth_signature does not verify",
+            TriggerRejected::WrongKey => "auth_key is not this app's key",
         })
     }
 }
@@ -135,6 +165,7 @@ pub const MAX_CHANNEL_NAME: usize = 164;
 /// against the published 2012 vector.
 pub fn verify_trigger(
     secret: &str,
+    expected_key: Option<&str>,
     path: &str,
     query: Option<&str>,
     body: &[u8],
@@ -161,7 +192,7 @@ pub fn verify_trigger(
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     };
-    let (Some(_key), Some(ts), Some(_ver), Some(md5)) = (
+    let (Some(key), Some(ts), Some(_ver), Some(md5)) = (
         find("auth_key"),
         find("auth_timestamp"),
         find("auth_version"),
@@ -169,6 +200,11 @@ pub fn verify_trigger(
     ) else {
         return Err(TriggerRejected::MissingAuth);
     };
+    // With apps configured, the key is part of the identity: the right signature under
+    // another app's key is still another app.
+    if expected_key.is_some_and(|k| !ct_eq(k.as_bytes(), key.as_bytes())) {
+        return Err(TriggerRejected::WrongKey);
+    }
 
     // The body hash is checked first and in constant time: it is the cheapest thing
     // to get wrong, and it pins the signature to *this* body rather than to any body
@@ -225,8 +261,17 @@ pub fn warn_unauthenticated_trigger_once() {
     }
 }
 
-/// One event to fan out: (channel, ready-to-send Pusher frame JSON).
-type Item = (String, Bytes);
+/// One event to fan out to every connection, which decides for itself whether it wants it.
+#[derive(Clone)]
+struct Item {
+    channel: String,
+    /// The ready-to-send Pusher frame.
+    frame: Bytes,
+    /// The app it was published for (`None`: no apps configured, or `askr_broadcast()`).
+    app: Option<String>,
+    /// The socket that caused it, which must not get it back (`toOthers()`).
+    except: Option<String>,
+}
 
 /// A per-worker registry of live WebSocket connections. The broadcast-ring
 /// tailer pushes every event to every connection task, which filters by its own
@@ -245,8 +290,13 @@ impl PusherHub {
 
     /// Deliver an event to every connection (each filters by subscription).
     pub fn deliver(&self, channel: &str, payload: &[u8]) {
-        let frame = build_event_frame(channel, payload);
-        let item = (channel.to_string(), frame);
+        let (frame, app, except) = build_event_frame(channel, payload);
+        let item = Item {
+            channel: channel.to_string(),
+            frame,
+            app,
+            except,
+        };
         self.conns
             .lock()
             .unwrap()
@@ -270,12 +320,22 @@ fn socket_id() -> String {
 /// object with an `event` key (as the HTTP trigger publishes), forward it with
 /// the channel injected; otherwise wrap the raw payload as a `message` event
 /// (so `askr_broadcast()` also reaches Pusher clients).
-fn build_event_frame(channel: &str, payload: &[u8]) -> Bytes {
+///
+/// Also returns the app the event belongs to and the socket to leave out, which a
+/// trigger records next to the event (under [`ORIGIN`]) and which never reach a client.
+fn build_event_frame(channel: &str, payload: &[u8]) -> (Bytes, Option<String>, Option<String>) {
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
         if let Some(event) = v.get("event").and_then(|e| e.as_str()) {
             let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
             let out = serde_json::json!({"event": event, "channel": channel, "data": data});
-            return Bytes::from(out.to_string());
+            let origin = v.get(ORIGIN);
+            let field = |name: &str| {
+                origin
+                    .and_then(|o| o.get(name))
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+            };
+            return (Bytes::from(out.to_string()), field("app"), field("except"));
         }
     }
     let out = serde_json::json!({
@@ -283,17 +343,63 @@ fn build_event_frame(channel: &str, payload: &[u8]) -> Bytes {
         "channel": channel,
         "data": String::from_utf8_lossy(payload),
     });
-    Bytes::from(out.to_string())
+    (Bytes::from(out.to_string()), None, None)
+}
+
+/// What the SSE endpoint (`/askr/events`) may send for a broadcast-ring payload.
+///
+/// `askr_broadcast()` payloads are SSE's own and go out as they are. A Pusher trigger's
+/// event that belongs to a `[[pusher.app]]` is held back: SSE has no notion of apps, so
+/// it would hand one app's events to a subscriber of the same channel name in another.
+/// Otherwise it goes out as it always did, `{"event", "data"}`, without the bookkeeping
+/// the trigger recorded next to it. (`private-` and `presence-` channels need no check
+/// here: SSE refuses to subscribe to them at all — see `sse_response`.)
+pub fn for_sse(payload: &[u8]) -> Option<Vec<u8>> {
+    // Cheap first: the marker is a literal key in what `trigger` wrote.
+    if !payload
+        .windows(ORIGIN.len())
+        .any(|w| w == ORIGIN.as_bytes())
+    {
+        return Some(payload.to_vec());
+    }
+    let Ok(serde_json::Value::Object(mut v)) = serde_json::from_slice(payload) else {
+        return Some(payload.to_vec());
+    };
+    let Some(origin) = v.remove(ORIGIN) else {
+        return Some(payload.to_vec());
+    };
+    if origin.get("app").is_some_and(|a| !a.is_null()) {
+        return None;
+    }
+    serde_json::to_vec(&v).ok()
 }
 
 /// Handle one upgraded WebSocket connection: Pusher handshake + subscribe /
 /// unsubscribe / ping, and fan out matching broadcast events.
-pub async fn serve(fut: UpgradeFut, hub: std::sync::Arc<PusherHub>, secret: Option<String>) {
+///
+/// `app` is the app the path's key named, or `None` when no apps are configured.
+/// `unknown_key` is set instead when apps are configured and the key names none of them:
+/// the client then gets Pusher's error 4001, which tells pusher-js not to reconnect.
+pub async fn serve(
+    fut: UpgradeFut,
+    hub: std::sync::Arc<PusherHub>,
+    secret: Option<String>,
+    app: Option<String>,
+    unknown_key: bool,
+) {
     let Ok(mut ws) = fut.await else {
         return;
     };
     // On the socket itself: the collector wraps a socket that already knows its limit.
     ws.set_max_message_size(MAX_CLIENT_MESSAGE_BYTES);
+    if unknown_key {
+        let err = r#"{"event":"pusher:error","data":{"code":4001,"message":"App key not in this cluster"}}"#;
+        let _ = ws
+            .write_frame(Frame::text(Payload::Owned(err.as_bytes().to_vec())))
+            .await;
+        let _ = ws.write_frame(Frame::close(4001, b"unknown app key")).await;
+        return;
+    }
     let mut ws = FragmentCollector::new(ws);
     let mut rx = hub.register();
     let mut subs: HashSet<String> = HashSet::new();
@@ -315,12 +421,16 @@ pub async fn serve(fut: UpgradeFut, hub: std::sync::Arc<PusherHub>, secret: Opti
             biased;
             item = rx.recv() => {
                 match item {
-                    Some((chan, frame)) if subs.contains(&chan) => {
-                        if ws.write_frame(Frame::text(Payload::Owned(frame.to_vec()))).await.is_err() {
+                    Some(item)
+                        if subs.contains(&item.channel)
+                            && item.app == app
+                            && item.except.as_deref() != Some(sid.as_str()) =>
+                    {
+                        if ws.write_frame(Frame::text(Payload::Owned(item.frame.to_vec()))).await.is_err() {
                             break;
                         }
                     }
-                    Some(_) => {} // not subscribed to that channel
+                    Some(_) => {} // another channel, another app, or the sender itself
                     None => break,
                 }
             }
@@ -422,12 +532,25 @@ fn subscription_error(channel: &str, error: &str) -> String {
     .to_string()
 }
 
+/// Why a verified trigger could not be published.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublishFailed {
+    /// A channel name or the event is larger than the broadcast ring holds.
+    TooLarge,
+    /// The ring is not there to publish into.
+    Unavailable,
+}
+
 /// Handle `POST /apps/{app_id}/events` — the Pusher HTTP trigger API. Parses
-/// `{name, channel|channels, data}` and publishes into the broadcast ring, which
-/// the WS tailer fans out. Returns the JSON body for the 200 response.
-pub fn trigger(body: &[u8]) -> String {
+/// `{name, channel|channels, data, socket_id}` and publishes into the broadcast ring,
+/// which the WS tailer fans out, marked with the `app` it belongs to and the socket to
+/// leave out. Returns the JSON body for the 200 response.
+///
+/// An event the ring cannot hold is an error, not a 200: the application then sees its
+/// broadcast fail rather than believing it was delivered.
+pub fn trigger(body: &[u8], app: Option<&str>) -> Result<String, PublishFailed> {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return "{}".to_string();
+        return Ok("{}".to_string());
     };
     let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("message");
     let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
@@ -440,12 +563,32 @@ pub fn trigger(body: &[u8]) -> String {
         channels.extend(arr.iter().filter_map(|c| c.as_str().map(String::from)));
     }
 
+    let except = v.get("socket_id").and_then(|s| s.as_str());
     // Publish the inner Pusher payload; build_event_frame injects the channel.
-    let inner = serde_json::json!({"event": name, "data": data}).to_string();
+    let inner = serde_json::json!({
+        "event": name,
+        "data": data,
+        ORIGIN: {"app": app, "except": except},
+    })
+    .to_string();
     for ch in &channels {
-        crate::broadcast::publish(ch.as_bytes(), inner.as_bytes());
+        if !crate::broadcast::publish(ch.as_bytes(), inner.as_bytes()) {
+            // The shared-memory ring refuses what doesn't fit its slots; the SQL backend
+            // has no such limit, so its refusals are outages.
+            #[cfg(feature = "sql-backend")]
+            let ring = !crate::broadcast_sql::enabled();
+            #[cfg(not(feature = "sql-backend"))]
+            let ring = true;
+            let too_large = ch.len() > crate::broadcast::CHAN_MAX
+                || inner.len() > crate::broadcast::PAYLOAD_MAX;
+            return Err(if ring && too_large {
+                PublishFailed::TooLarge
+            } else {
+                PublishFailed::Unavailable
+            });
+        }
     }
-    "{}".to_string()
+    Ok("{}".to_string())
 }
 
 /// Is this a `POST /apps/{id}/events` trigger request?
@@ -519,7 +662,7 @@ mod tests {
     #[test]
     fn a_trigger_signed_the_way_pusher_documents_it_verifies() {
         assert_eq!(
-            verify_trigger(V_SECRET, V_PATH, Some(V_QUERY), V_BODY, V_NOW),
+            verify_trigger(V_SECRET, None, V_PATH, Some(V_QUERY), V_BODY, V_NOW),
             Ok(())
         );
         // Parameter order in the query must not matter: it is sorted before signing.
@@ -527,12 +670,12 @@ mod tests {
 &auth_signature=da454824c97ba181a32ccc17a72625ba02771f50b50e1e7430e47a1f3f457e6c\
 &auth_key=278d425bdf160c739803&auth_timestamp=1353088179";
         assert_eq!(
-            verify_trigger(V_SECRET, V_PATH, Some(shuffled), V_BODY, V_NOW),
+            verify_trigger(V_SECRET, None, V_PATH, Some(shuffled), V_BODY, V_NOW),
             Ok(())
         );
         // Ten minutes of skew is allowed either way.
         assert_eq!(
-            verify_trigger(V_SECRET, V_PATH, Some(V_QUERY), V_BODY, V_NOW + 599),
+            verify_trigger(V_SECRET, None, V_PATH, Some(V_QUERY), V_BODY, V_NOW + 599),
             Ok(())
         );
     }
@@ -542,8 +685,9 @@ mod tests {
     #[test]
     fn a_forged_or_replayed_trigger_is_refused() {
         use TriggerRejected::*;
-        let v =
-            |q: Option<&str>, body: &[u8], now: u64| verify_trigger(V_SECRET, V_PATH, q, body, now);
+        let v = |q: Option<&str>, body: &[u8], now: u64| {
+            verify_trigger(V_SECRET, None, V_PATH, q, body, now)
+        };
 
         // The attack this closes: no auth at all.
         assert_eq!(v(None, V_BODY, V_NOW), Err(MissingAuth));
@@ -564,11 +708,18 @@ mod tests {
 
         // Wrong secret, wrong path, tampered signature.
         assert_eq!(
-            verify_trigger("other-secret", V_PATH, Some(V_QUERY), V_BODY, V_NOW),
+            verify_trigger("other-secret", None, V_PATH, Some(V_QUERY), V_BODY, V_NOW),
             Err(BadSignature)
         );
         assert_eq!(
-            verify_trigger(V_SECRET, "/apps/4/events", Some(V_QUERY), V_BODY, V_NOW),
+            verify_trigger(
+                V_SECRET,
+                None,
+                "/apps/4/events",
+                Some(V_QUERY),
+                V_BODY,
+                V_NOW
+            ),
             Err(BadSignature)
         );
         let tampered = V_QUERY.replace("da454824", "00000000");
@@ -644,5 +795,110 @@ mod tests {
         let reply = handle_client_message(msg, &mut subs, "1.1", Some("s")).unwrap();
         assert!(reply.contains("subscription_succeeded"));
         assert!(subs.contains("orders"));
+    }
+
+    fn apps() -> Vec<PusherApp> {
+        vec![
+            PusherApp {
+                id: "3".into(),
+                key: "278d425bdf160c739803".into(),
+                secret: V_SECRET.into(),
+            },
+            PusherApp {
+                id: "shop".into(),
+                key: "shop-key".into(),
+                secret: "shop-secret".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn requests_find_their_app_by_key_and_by_id() {
+        let apps = apps();
+        assert_eq!(app_by_key(&apps, "/app/shop-key").unwrap().id, "shop");
+        assert_eq!(
+            app_by_key(&apps, "/app/shop-key?protocol=7&client=js")
+                .unwrap()
+                .id,
+            "shop"
+        );
+        assert!(app_by_key(&apps, "/app/nope").is_none());
+        assert_eq!(
+            app_by_id(&apps, "/apps/shop/events").unwrap().key,
+            "shop-key"
+        );
+        assert!(app_by_id(&apps, "/apps/nope/events").is_none());
+        assert!(app_by_id(&apps, "/apps/shop/channels").is_none());
+    }
+
+    /// The published vector signs with key `278d425bdf160c739803`: right signature, right
+    /// key. The same signature presented to an app with another key is refused.
+    #[test]
+    fn a_trigger_must_carry_its_own_apps_key() {
+        assert_eq!(
+            verify_trigger(
+                V_SECRET,
+                Some("278d425bdf160c739803"),
+                V_PATH,
+                Some(V_QUERY),
+                V_BODY,
+                V_NOW
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_trigger(
+                V_SECRET,
+                Some("shop-key"),
+                V_PATH,
+                Some(V_QUERY),
+                V_BODY,
+                V_NOW
+            ),
+            Err(TriggerRejected::WrongKey)
+        );
+    }
+
+    /// What a trigger records beside the event — its app, the socket to leave out — is
+    /// for the fan-out to read, never for a client to see.
+    #[test]
+    fn a_triggers_bookkeeping_never_reaches_the_client() {
+        let payload = serde_json::json!({
+            "event": "ping",
+            "data": "{\"n\":1}",
+            ORIGIN: {"app": "shop", "except": "1.2"},
+        })
+        .to_string();
+        let (frame, app, except) = build_event_frame("demo", payload.as_bytes());
+        let frame: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(
+            frame,
+            serde_json::json!({"event": "ping", "channel": "demo", "data": "{\"n\":1}"})
+        );
+        assert_eq!(app.as_deref(), Some("shop"));
+        assert_eq!(except.as_deref(), Some("1.2"));
+
+        // An askr_broadcast() payload belongs to no app.
+        let (_, app, except) = build_event_frame("demo", br#"{"event":"x","data":1}"#);
+        assert_eq!((app, except), (None, None));
+    }
+
+    /// SSE knows no apps: it gets `askr_broadcast()` payloads as they are, and a
+    /// trigger's event only when it belongs to no app — in the shape it always had.
+    #[test]
+    fn sse_gets_pusher_events_only_without_apps_and_without_bookkeeping() {
+        let trig = |app: Option<&str>| {
+            serde_json::json!({"event": "e", "data": "d", ORIGIN: {"app": app, "except": "1.2"}})
+                .to_string()
+        };
+        let own = br#"{"event":"x","data":1}"#;
+        assert_eq!(for_sse(own).unwrap(), own.to_vec());
+        assert_eq!(for_sse(b"plain text").unwrap(), b"plain text".to_vec());
+
+        let out = for_sse(trig(None).as_bytes()).unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out, serde_json::json!({"event": "e", "data": "d"}));
+
+        assert!(for_sse(trig(Some("shop")).as_bytes()).is_none());
     }
 }
