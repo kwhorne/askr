@@ -3,7 +3,15 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.10.0 — 2026-12-02
+
+Askr can now host applications that are their own HTTP server, Laravel Rust first. It
+serves their static files and forwards the rest (`upstream`), takes Reverb's place for
+their broadcasting (`[[pusher.app]]`), and can run them itself, with their queue workers
+and scheduler, deploying a new build with no failed request (`[site.app]`). All three are
+off unless configured. Verified against a laravel-rust 0.1.4 application and `pusher-js`
+8.6: 537 of 537 requests answered through a deploy, and a request in flight finished on
+the old build.
 
 ### Added
 

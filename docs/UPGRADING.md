@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.9.8; ARCH=$(uname -m)
+VER=v1.10.0; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.9.8     # or :1.7 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.10.0     # or :1.10 to follow patches
 ```
 
-Pin the **exact** version in production and bump it deliberately. `:1.9` follows
+Pin the **exact** version in production and bump it deliberately. `:1.10` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.9.8-full`) are the same server built with the optional features
+The `-full` tags (`1.10.0-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,28 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.10.0
+
+**Nothing to change.** The new keys — `upstream`, `[[pusher.app]]`, `[server.app]` and
+`[site.app]` — do nothing until you set them.
+
+**To serve a Laravel Rust application,** see [LARAVEL-RUST.md](LARAVEL-RUST.md): either
+point `upstream` at a binary you run yourself, or let Askr run and deploy it with
+`[site.app]`. Either way the application needs `trust_proxies(["127.0.0.1"])`.
+
+**If you broadcast through Askr's Pusher endpoint,** two fixes can change what your
+application sees:
+
+- `toOthers()` now works: the browser that caused an event no longer gets it back. If
+  your front end relied on hearing its own events, it will stop hearing them.
+- An event over 3 KB, or on a channel name over 64 bytes, is now answered `413` instead of
+  `200`. Those events were always dropped; your application now gets an error for them
+  where it used to believe they were delivered. Send an id and let the browser fetch the
+  rest.
+
+**With `[server.app]` or `[site.app]`, `POST /api/reload` and SIGHUP also deploy the
+application.** A renewed certificate still rolls only the PHP workers.
 
 ### To 1.9.8
 
