@@ -332,6 +332,18 @@ impl PusherHub {
         });
     }
 
+    /// Connections whose task is still running. A draining worker waits for these too:
+    /// they are spawned apart from the HTTP connections it counts, and exiting first
+    /// would cut them before they had sent their close frame.
+    pub fn open(&self) -> usize {
+        self.conns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| !c.tx.is_closed())
+            .count()
+    }
+
     /// Drop closed connections (called periodically).
     pub fn prune(&self) {
         self.conns.lock().unwrap().retain(|c| !c.tx.is_closed());

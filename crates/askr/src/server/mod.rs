@@ -559,7 +559,11 @@ pub async fn run(
     rt.drain.send_replace(true);
     rt.sse.close_all();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while rt.active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    // WebSockets too: they say `1001 going away` and close in a moment, but only if the
+    // process is still here to let them.
+    while (rt.active.load(Ordering::SeqCst) > 0 || rt.pusher.open() > 0)
+        && Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Ok(())
