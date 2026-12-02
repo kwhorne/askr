@@ -152,11 +152,22 @@ fn path_hash(p: &std::ffi::OsStr) -> u64 {
     bytes_hash(p.as_encoded_bytes())
 }
 
-/// [`path_hash`] over plain bytes.
-fn bytes_hash(bytes: &[u8]) -> u64 {
+/// [`path_hash`] over plain bytes — what `DefaultHasher` gives `<[u8]>::hash` today.
+///
+/// Also the queue ring's queue-name hash: it is stored in a ring that `[queue] persist`
+/// keeps across restarts, so it must not move with the toolchain either.
+pub(crate) fn bytes_hash(bytes: &[u8]) -> u64 {
     let mut msg = Vec::with_capacity(8 + bytes.len());
     msg.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     msg.extend_from_slice(bytes);
+    sip13(&msg)
+}
+
+/// What `DefaultHasher` gives `str::hash` today: the bytes and a `0xff` terminator.
+pub(crate) fn str_hash(s: &str) -> u64 {
+    let mut msg = Vec::with_capacity(s.len() + 1);
+    msg.extend_from_slice(s.as_bytes());
+    msg.push(0xff);
     sip13(&msg)
 }
 
@@ -372,6 +383,31 @@ pub(crate) mod tests {
     /// The namespace hash is `DefaultHasher`'s answer today, held fixed: same value for
     /// every path, so no application moves on the upgrade that introduces it — and
     /// none will move when a toolchain changes the std algorithm.
+    /// The queue ring's hashes, held to what `DefaultHasher` gave them before they were
+    /// written out: a ring persisted by an older Askr keeps its object name and its jobs'
+    /// queue hashes across the upgrade that brings this.
+    #[test]
+    fn the_queue_hashes_are_the_ones_persisted_rings_already_have() {
+        use std::hash::{Hash, Hasher};
+        let mut names: Vec<String> = vec![
+            String::new(),
+            "default".into(),
+            "mail".into(),
+            "høy-prioritet".into(),
+        ];
+        for n in 0..70 {
+            names.push("q".repeat(n));
+        }
+        for n in &names {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            n.as_bytes().hash(&mut h);
+            assert_eq!(bytes_hash(n.as_bytes()), h.finish(), "bytes {n:?}");
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            n.as_str().hash(&mut h);
+            assert_eq!(str_hash(n), h.finish(), "str {n:?}");
+        }
+    }
+
     #[test]
     fn the_namespace_hash_is_the_one_applications_already_have() {
         use std::hash::{Hash, Hasher};

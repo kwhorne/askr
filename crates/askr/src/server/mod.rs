@@ -795,6 +795,7 @@ where
                         .or_else(|| config.pusher_secret.clone()),
                     app.map(|a| a.id.clone()),
                     unknown_key,
+                    rt.drain.subscribe(),
                 ));
                 let (parts, _) = resp.into_parts();
                 Response::from_parts(parts, full(Bytes::new()))

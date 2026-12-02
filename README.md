@@ -93,7 +93,7 @@ Docker, tarball and source installs are covered step by step in
 | **Caching** | Response cache with tag invalidation, ESI fragment assembly, `PURGE`/`BAN`, declarative per-path rules, request coalescing, `stale-if-error`, survives restarts |
 | **Without Redis** | Shared-memory cache, sessions, atomic locks, counters, job queue and broadcasting — with Laravel drivers in [`packages/laravel`](packages/laravel) |
 | **Operations** | Zero-downtime rolling reload with canary judging, supervised queue workers and scheduler, fleet-wide rate limiting, leak-aware recycling, admin dashboard and Prometheus metrics |
-| **Security** | Signed and verified self-update, seccomp + Landlock sandbox, `unsafe` confined to the PHP FFI boundary |
+| **Security** | Signed and verified self-update, seccomp + Landlock sandbox, `unsafe` limited to the PHP FFI, shared memory and process control ([why](docs/ARCHITECTURE.md)) |
 
 Every capability is documented at
 [elyracode.com/docs/askr](https://elyracode.com/docs/askr/).

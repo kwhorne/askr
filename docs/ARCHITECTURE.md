@@ -52,10 +52,20 @@ the one thread that created it.
 - feeds the request body to `php://input` via `read_post`,
 - injects `$_SERVER` via `register_server_variables`.
 
-All `unsafe` is confined to this FFI boundary; the rest of the server is safe
-Rust. PHP is the single `unsafe` frontier — and on Linux it can be boxed in with
-`--sandbox` (seccomp no-exec + optional Landlock write-restriction; see
-[Sandbox](SANDBOX.md)).
+`unsafe` lives in three places, each for a reason safe Rust can't cover:
+
+- **The PHP FFI boundary** (`askr-php` and the callbacks above): calling into libphp
+  and being called back by it.
+- **The shared-memory substrate**: the cache, response cache, queue ring, broadcast
+  ring, rate limiter and metrics are `mmap`ed regions shared by forked processes, read
+  lock-free with seqlocks and written under `shmlock`. Raw pointers into a mapping are
+  `unsafe` by nature.
+- **POSIX process control**: `fork`, signals, `waitpid`, `prctl` and the sandbox's
+  seccomp and Landlock calls.
+
+Request handling, routing, HTTP, TLS and configuration are safe Rust. PHP itself is the
+largest risk, and on Linux it can be boxed in with `--sandbox` (seccomp no-exec +
+optional Landlock write-restriction; see [Sandbox](SANDBOX.md)).
 
 ## Two serving modes
 

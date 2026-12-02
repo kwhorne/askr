@@ -147,7 +147,12 @@ tags, so:
 | more classes than fit | nothing — and it isn't cached | — |
 
 The last row matters: Askr **refuses** to cache a response carrying more tags than an
-entry holds, rather than storing one whose invalidation silently doesn't work. A page
+entry holds, rather than storing one whose invalidation silently doesn't work.
+
+**A query that finds nothing tags nothing.** Eloquent's `retrieved` event fires per
+model, so a page whose list came back empty records no `posts` tag, and creating the
+first post does not clear it: it stays empty until its TTL runs out. Give pages that can
+be empty a short TTL. A page
 you can't invalidate is worse than a page you didn't cache.
 
 Creating a model clears the class tag too — a brand-new product has no page of its own

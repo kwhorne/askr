@@ -3,6 +3,45 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Fixed
+
+- **A broadcast event could be lost.** Publishers take a sequence number before they
+  write their event, so a later one can finish first. A reader that came by in between
+  skipped the unfinished slot and moved past it, and that event never reached any SSE or
+  Pusher subscriber. The reader now waits for it, and gives up on a slot only after one
+  second (its publisher died mid-write). The ring's seqlock also gained the fences
+  `cache.rs` already had, without which an ARM64 reader could accept a half-written event.
+- **A burst in one Pusher app no longer disconnects another app's clients.** Every event
+  went to every WebSocket on the worker, and a connection 256 events behind was dropped,
+  even if it had subscribed to none of them. Events now go only to the connections of
+  their app that subscribed to their channel.
+- **A reload tells open WebSockets to reconnect.** A draining worker sends `1001 going
+  away`, so pusher-js and Echo move to a worker that is staying at once, instead of
+  finding the connection cut when the old one exits.
+- **The persisted queue ring no longer depends on std's `DefaultHasher`.** Its object name
+  and its jobs' queue hashes now use the written-out SipHash-1-3 the namespaces already
+  use, with the same values, so a ring persisted by this or an earlier release is found
+  after a toolchain change.
+- **`askr-laravel`: the model collector is switched off even if the request throws.** It is
+  a singleton, so in worker mode it could otherwise keep recording models on later
+  requests.
+
+### Changed
+
+- **The Docker image verifies the release tarball's minisign signature** against
+  `keys/release.pub` from the source being built, as `askr upgrade` does. The `.sha256`
+  it checked before comes from the same release page, so it proved the download intact
+  but not who made it.
+
+### Documentation
+
+- `unsafe` is described as it is: the PHP FFI boundary, the shared-memory substrate and
+  POSIX process control, not the FFI boundary alone.
+- `askr-laravel`: a page whose query found nothing has no tag, so creating the first
+  record doesn't clear it. Give such pages a short TTL.
+
 ## 1.10.0 — 2026-12-02
 
 Askr can now host applications that are their own HTTP server, Laravel Rust first. It

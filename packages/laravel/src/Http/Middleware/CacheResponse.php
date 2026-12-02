@@ -50,13 +50,22 @@ final class CacheResponse
             $this->deps->start();
         }
 
-        /** @var Response $response */
-        $response = $next($request);
+        // The collector is a singleton, so in worker mode it outlives the request: if it
+        // were left on, every later request would record models until the next cached
+        // route turned it off. Route middleware gets exceptions back as responses, but a
+        // global registration, or a test without exception handling, would not.
+        try {
+            /** @var Response $response */
+            $response = $next($request);
+        } finally {
+            if ($cacheable) {
+                $this->deps->stop();
+            }
+        }
 
         if (! $cacheable) {
             return $response;
         }
-        $this->deps->stop();
 
         if (! $this->shouldCache($request, $response)) {
             return $response;

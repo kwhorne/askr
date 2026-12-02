@@ -4801,3 +4801,34 @@ fn app_config_mistakes_are_refused_at_startup() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A reload drains every worker. A WebSocket on one is told so — `1001 going away` —
+/// so pusher-js reconnects at once, instead of finding its connection cut when the
+/// worker exits.
+#[test]
+fn a_reload_tells_open_websockets_to_go_away() {
+    let s = Server::start(
+        "pusher-drain",
+        &[("index.php", "<?php echo 'ok';")],
+        TWO_APPS,
+    );
+    let (mut ws, _) = Ws::pusher(s.port, "shop-key");
+    ws.subscribe("orders");
+    s.signal(libc::SIGHUP);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline {
+        match ws.recv(Duration::from_secs(1)) {
+            Some(m) if m.starts_with("CLOSE") => {
+                assert_eq!(m, "CLOSE 1001", "{seen:?}");
+                return;
+            }
+            Some(m) => seen.push(m),
+            None => {}
+        }
+    }
+    panic!(
+        "no close frame during the reload; got {seen:?}\n{}",
+        s.log_contents()
+    );
+}
