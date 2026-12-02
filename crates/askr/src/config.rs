@@ -79,6 +79,42 @@ pub struct SiteSpec {
     /// Seconds to keep retrying while the upstream refuses connections (default 10).
     #[serde(default)]
     pub upstream_retry: Option<u64>,
+    /// `[site.app]`: an application that is its own HTTP server, run by Askr — see
+    /// [`AppSpec`]. Instead of `upstream`.
+    #[serde(default)]
+    pub app: Option<AppSpec>,
+}
+
+/// `[server.app]` / `[site.app]`: Askr starts the application's binary on a port of its
+/// own, swaps to a new build only once `/up` answers, and runs its queue workers and
+/// scheduler. See `crate::managed`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct AppSpec {
+    /// The binary, relative to `dir` unless absolute, e.g. `target/release/app`.
+    pub command: String,
+    /// The application's base path (working directory and `APP_BASE_PATH`). Default:
+    /// the directory above the site's `root`.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// `queue:work` processes to keep running (default 0).
+    #[serde(default)]
+    pub queue: usize,
+    /// Keep one `schedule:work` running (default false).
+    #[serde(default)]
+    pub schedule: bool,
+    /// Environment for every process, on top of Askr's own and the application's `.env`.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Commands run with the new build before it serves, in order, e.g.
+    /// `["migrate --force"]`. One that fails stops the deploy.
+    #[serde(default)]
+    pub release: Vec<String>,
+    /// Seconds a new build gets to answer `/up` (default 30).
+    #[serde(default)]
+    pub ready_timeout: Option<u64>,
+    /// Seconds an old process gets to finish after SIGTERM (default 25).
+    #[serde(default)]
+    pub drain: Option<u64>,
 }
 
 /// `upstream = "127.0.0.1:8000"`, or several to spread over and fail over between:
@@ -99,6 +135,125 @@ impl UpstreamSpec {
     }
 }
 
+/// Where a server or site sends what its docroot doesn't hold: an `upstream`, an `app`
+/// Askr runs, or neither (PHP).
+struct Backend<'a> {
+    upstream: Option<&'a UpstreamSpec>,
+    app: Option<&'a AppSpec>,
+    timeout: Option<u64>,
+    retry: Option<u64>,
+    /// `root` as configured, for the default `dir`.
+    root: &'a std::path::Path,
+    /// The site's first host, for logs and the `/up` probe's `Host`.
+    host: Option<&'a str>,
+    place: String,
+}
+
+/// Resolve an `upstream` or an `app` and its timing keys into the runtime form. A managed
+/// application takes the next slot of the shared port table and is pushed onto `apps`.
+fn resolve_backend(
+    b: Backend<'_>,
+    apps: &mut Vec<crate::managed::App>,
+) -> Result<Option<std::sync::Arc<crate::server::Upstream>>> {
+    let Some(spec) = b.app else {
+        return resolve_upstream(b.upstream, b.timeout, b.retry, &b.place);
+    };
+    let place = &b.place;
+    anyhow::ensure!(
+        b.upstream.is_none(),
+        "{place} sets both upstream and app — app is an upstream Askr runs itself; choose one"
+    );
+    anyhow::ensure!(
+        apps.len() < crate::managed::MAX_APPS,
+        "{place}: at most {} applications with app",
+        crate::managed::MAX_APPS
+    );
+    anyhow::ensure!(
+        !spec.command.trim().is_empty(),
+        "{place} app.command is empty"
+    );
+    let dir = match &spec.dir {
+        Some(d) => d.clone(),
+        None => match b.root.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+    };
+    // Absolute, but not resolved: a `current` symlink is followed per deploy, not now.
+    let dir = crate::ns::app_path(&dir);
+    anyhow::ensure!(
+        dir.is_dir(),
+        "{place} app.dir {} is not a directory",
+        dir.display()
+    );
+    let command = PathBuf::from(spec.command.trim());
+    let bin = dir.join(&command);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&bin)
+            .with_context(|| format!("{place} app.command {} not found", bin.display()))?;
+        anyhow::ensure!(
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+            "{place} app.command {} is not an executable file",
+            bin.display()
+        );
+    }
+    for k in spec.env.keys() {
+        anyhow::ensure!(
+            k != "SERVER_HOST" && k != "SERVER_PORT",
+            "{place} app.env sets {k}, which Askr chooses — it starts each build on a \
+             loopback port of its own and sends the traffic there"
+        );
+    }
+    let mut release = Vec::new();
+    for r in &spec.release {
+        let args: Vec<String> = r.split_whitespace().map(str::to_string).collect();
+        anyhow::ensure!(!args.is_empty(), "{place} app.release has an empty command");
+        release.push(args);
+    }
+    anyhow::ensure!(
+        spec.queue <= 64,
+        "{place} app.queue = {} — more than 64 queue workers is a typo",
+        spec.queue
+    );
+    let ready = spec
+        .ready_timeout
+        .unwrap_or(crate::managed::defaults::READY_TIMEOUT);
+    let drain = spec.drain.unwrap_or(crate::managed::defaults::DRAIN);
+    anyhow::ensure!(ready >= 1, "{place} app.ready_timeout must be at least 1");
+    anyhow::ensure!(drain >= 1, "{place} app.drain must be at least 1");
+    let name = b.host.unwrap_or("server").to_string();
+    let slot = apps.len();
+    let up = crate::server::Upstream::managed(
+        &name,
+        slot,
+        b.timeout.unwrap_or(crate::server::proxy_defaults::TIMEOUT),
+        b.retry.unwrap_or(crate::server::proxy_defaults::RETRY),
+    )
+    .map_err(|e| anyhow::anyhow!("{place}: {e}"))?;
+    apps.push(crate::managed::App {
+        probe_host: b
+            .host
+            .map(|h| h.trim_start_matches("*.").to_string())
+            .unwrap_or_else(|| "localhost".into()),
+        name,
+        slot,
+        command,
+        dir,
+        queue: spec.queue,
+        schedule: spec.schedule,
+        env: spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        release,
+        ready_timeout: std::time::Duration::from_secs(ready),
+        drain: std::time::Duration::from_secs(drain),
+    });
+    Ok(Some(std::sync::Arc::new(up)))
+}
+
 /// Resolve an `upstream` and its timing keys into the runtime form. Timing keys without
 /// an `upstream` are an error: they would silently do nothing.
 fn resolve_upstream(
@@ -110,7 +265,7 @@ fn resolve_upstream(
     let Some(spec) = spec else {
         anyhow::ensure!(
             timeout.is_none() && retry.is_none(),
-            "{place} sets upstream_timeout or upstream_retry but no upstream"
+            "{place} sets upstream_timeout or upstream_retry but no upstream (or app)"
         );
         return Ok(None);
     };
@@ -282,6 +437,10 @@ pub struct ServerSection {
     /// Seconds to keep retrying while the upstream refuses connections (default 10).
     #[serde(default)]
     pub upstream_retry: Option<u64>,
+    /// `[server.app]`: an application that is its own HTTP server, run by Askr — see
+    /// [`AppSpec`]. Instead of `upstream`.
+    #[serde(default)]
+    pub app: Option<AppSpec>,
     /// A name for this application (`shop`), used instead of its docroot to tell its data
     /// apart from other applications'. The same name is the same application on every
     /// host — which lets the durable SQL backends keep applications apart, as shared
@@ -624,6 +783,7 @@ impl Default for ServerSection {
             upstream: None,
             upstream_timeout: None,
             upstream_retry: None,
+            app: None,
             app_id: None,
             workers: default_workers(),
             workers_min: None,
@@ -766,17 +926,24 @@ impl FileConfig {
         let docroot = app_root(&self.server.root, "server.root")?;
 
         let front = PathBuf::from(&self.server.front);
-        let upstream = resolve_upstream(
-            self.server.upstream.as_ref(),
-            self.server.upstream_timeout,
-            self.server.upstream_retry,
-            "[server]",
+        let mut apps = Vec::new();
+        let upstream = resolve_backend(
+            Backend {
+                upstream: self.server.upstream.as_ref(),
+                app: self.server.app.as_ref(),
+                timeout: self.server.upstream_timeout,
+                retry: self.server.upstream_retry,
+                root: &self.server.root,
+                host: None,
+                place: "[server]".into(),
+            },
+            &mut apps,
         )?;
         // An upstream serves what the docroot doesn't hold; there is no PHP entry point.
         anyhow::ensure!(
             upstream.is_some() || docroot.join(&front).is_file(),
-            "front controller not found: {} (or set upstream, if this application is its \
-             own HTTP server)",
+            "front controller not found: {} (or set upstream or [server.app], if this \
+             application is its own HTTP server)",
             docroot.join(&front).display()
         );
 
@@ -799,16 +966,22 @@ impl FileConfig {
         for (i, s) in self.site.iter().enumerate() {
             let sroot = app_root(&s.root, "site root")?;
             let sfront = PathBuf::from(&s.front);
-            let supstream = resolve_upstream(
-                s.upstream.as_ref(),
-                s.upstream_timeout,
-                s.upstream_retry,
-                &format!("[[site]] #{}", i + 1),
+            let supstream = resolve_backend(
+                Backend {
+                    upstream: s.upstream.as_ref(),
+                    app: s.app.as_ref(),
+                    timeout: s.upstream_timeout,
+                    retry: s.upstream_retry,
+                    root: &s.root,
+                    host: s.hosts.first().map(String::as_str),
+                    place: format!("[[site]] #{}", i + 1),
+                },
+                &mut apps,
             )?;
             anyhow::ensure!(
                 supstream.is_some() || sroot.join(&sfront).is_file(),
-                "site front controller not found: {} (or set upstream, if this site's \
-                 application is its own HTTP server)",
+                "site front controller not found: {} (or set upstream or [site.app], if this \
+                 site's application is its own HTTP server)",
                 sroot.join(&sfront).display()
             );
             anyhow::ensure!(!s.hosts.is_empty(), "each [[site]] needs at least one host");
@@ -1153,6 +1326,7 @@ impl FileConfig {
             docroot,
             front,
             upstream,
+            apps,
             pusher_apps,
             sidecar_docroot,
             scheduler_docroot,
@@ -1186,6 +1360,7 @@ impl FileConfig {
             docroot,
             front,
             upstream,
+            apps,
             pusher_apps,
             sidecar_docroot,
             scheduler_docroot,
@@ -1262,6 +1437,7 @@ impl FileConfig {
                     .collect(),
                 app_id: self.server.app_id.clone(),
                 upstream,
+                apps,
             },
             workers,
             workers_min: self.server.workers_min.unwrap_or(workers).max(1),
@@ -1386,6 +1562,8 @@ fn accepted_keys(table: &[&str]) -> &'static [&'static str] {
         ["sidecar"] => fields_of::<SidecarSpec>(),
         ["redirect"] => fields_of::<RedirectRule>(),
         ["site"] => fields_of::<SiteSpec>(),
+        ["server", "app"] | ["site", "app"] => fields_of::<AppSpec>(),
+        ["pusher", "app"] => fields_of::<PusherAppSpec>(),
         ["ratelimit"] => fields_of::<RateLimitRule>(),
         _ => &[],
     }
@@ -1587,6 +1765,8 @@ pub(crate) struct Checked {
     pub front: PathBuf,
     /// `[server] upstream`, resolved.
     pub upstream: Option<std::sync::Arc<crate::server::Upstream>>,
+    /// `[server.app]` and every `[site.app]`, in port-table order.
+    pub apps: Vec<crate::managed::App>,
     /// `[[pusher.app]]`, checked.
     pub pusher_apps: Vec<crate::pusher::PusherApp>,
     /// The application the queue workers and `[[sidecar]]` commands serve.

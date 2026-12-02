@@ -87,8 +87,11 @@ const FORWARDING: [HeaderName; 6] = [
 
 /// One `upstream`: where to send what the docroot doesn't hold.
 pub struct Upstream {
-    /// `host:port` authorities, tried in turn.
+    /// `host:port` authorities, tried in turn. Empty for an application Askr runs.
     targets: Vec<String>,
+    /// An application Askr runs itself (`[site.app]`): its name and its slot in the
+    /// shared port table, read per request so a deploy's swap reaches every worker.
+    managed: Option<(String, usize)>,
     /// Round-robin cursor over `targets`.
     next: AtomicUsize,
     /// Seconds to wait for response headers before answering 504.
@@ -104,6 +107,7 @@ impl std::fmt::Debug for Upstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Upstream")
             .field("targets", &self.targets)
+            .field("managed", &self.managed)
             .field("timeout", &self.timeout)
             .field("retry", &self.retry)
             .finish_non_exhaustive()
@@ -128,6 +132,7 @@ impl Upstream {
         }
         Ok(Upstream {
             targets: parsed,
+            managed: None,
             next: AtomicUsize::new(0),
             timeout: Duration::from_secs(timeout_secs),
             retry: Duration::from_secs(retry_secs),
@@ -135,9 +140,48 @@ impl Upstream {
         })
     }
 
-    /// The targets, for `askr why` and the startup log.
-    pub fn targets(&self) -> &[String] {
-        &self.targets
+    /// The application in `slot` of the shared port table, which Askr runs and moves
+    /// between ports on a deploy.
+    pub fn managed(
+        name: &str,
+        slot: usize,
+        timeout_secs: u64,
+        retry_secs: u64,
+    ) -> Result<Self, String> {
+        if timeout_secs == 0 {
+            return Err("upstream_timeout must be at least 1 second".into());
+        }
+        Ok(Upstream {
+            targets: Vec::new(),
+            managed: Some((name.to_string(), slot)),
+            next: AtomicUsize::new(0),
+            timeout: Duration::from_secs(timeout_secs),
+            retry: Duration::from_secs(retry_secs),
+            client: OnceLock::new(),
+        })
+    }
+
+    /// Where requests go, for `askr why` and the startup log.
+    pub fn describe(&self) -> String {
+        match &self.managed {
+            Some((name, slot)) => match crate::managed::port(*slot) {
+                0 => format!("{name} (run by Askr; not serving right now)"),
+                port => format!("{name} (run by Askr, on 127.0.0.1:{port})"),
+            },
+            None => self.targets.join(", "),
+        }
+    }
+
+    /// The addresses to try now. A managed application has one, or none while it is
+    /// starting or restarting.
+    fn current(&self) -> std::borrow::Cow<'_, [String]> {
+        match &self.managed {
+            Some((_, slot)) => match crate::managed::port(*slot) {
+                0 => std::borrow::Cow::Owned(Vec::new()),
+                port => std::borrow::Cow::Owned(vec![format!("127.0.0.1:{port}")]),
+            },
+            None => std::borrow::Cow::Borrowed(&self.targets),
+        }
     }
 
     fn client(&self) -> &HttpClient {
@@ -235,12 +279,17 @@ where
     let client = up.client();
     let deadline = Instant::now() + up.retry;
     let mut backoff = Duration::from_millis(25);
-    let n = up.targets.len();
+    let mut refused = None;
+    let idempotent = parts.method.is_idempotent();
+    let mut resent = false;
     loop {
+        // Read afresh on every pass: a managed application can move to another port
+        // while this request waits for it.
+        let targets = up.current();
+        let n = targets.len();
         let first = up.next.fetch_add(1, Ordering::Relaxed);
-        let mut refused = None;
         for i in 0..n {
-            let target = &up.targets[(first + i) % n];
+            let target = &targets[(first + i) % n];
             let mut builder = Request::builder()
                 .method(parts.method.clone())
                 .uri(format!("http://{target}{path_and_query}"))
@@ -258,6 +307,15 @@ where
                 // Nothing was sent: safe to send again, whatever the method.
                 Ok(Err(e)) if e.is_connect() => {
                     tracing::debug!(%target, error = %e, "upstream refused the connection");
+                    refused = Some((target.clone(), e));
+                }
+                // A connection the pool kept, to a process that has since died: the
+                // request may have been written, but a GET (or any idempotent method)
+                // can be sent again — as nginx does by default. Once: a request that
+                // itself kills the application must not take down the next one too.
+                Ok(Err(e)) if idempotent && !resent => {
+                    tracing::debug!(%target, error = %e, "upstream connection failed; sending again");
+                    resent = true;
                     refused = Some((target.clone(), e));
                 }
                 Ok(Err(e)) => {
@@ -283,7 +341,15 @@ where
         }
         if Instant::now() + backoff > deadline {
             note_error();
-            let (target, e) = refused.expect("every target was tried and refused");
+            let Some((target, e)) = refused else {
+                // Nothing to try at all: a managed application that is not serving.
+                tracing::warn!(upstream = %up.describe(), retry = ?up.retry,
+                    "application not serving");
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("askr: {} is not serving", up.describe()),
+                );
+            };
             tracing::warn!(%target, error = %e, retry = ?up.retry, "upstream unreachable");
             return text(
                 StatusCode::BAD_GATEWAY,

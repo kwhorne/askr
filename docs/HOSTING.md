@@ -71,7 +71,21 @@ root     = "/var/www/rust-app/public"   # served by Askr
 upstream = "127.0.0.1:8000"             # everything else
 ```
 
-PHP sites and upstream sites can share one instance, one certificate and one port.
+Or let Askr run the binary, with its queue worker and scheduler, and deploy new builds
+with no failed request:
+
+```toml
+[[site]]
+hosts = ["app.domene.no"]
+root  = "/var/www/rust-app/public"
+
+[site.app]
+command = "app"                         # /var/www/rust-app/app
+queue   = 1
+```
+
+PHP sites and upstream sites can share one instance, one certificate and one port. See
+[Laravel Rust](LARAVEL-RUST.md#let-askr-run-it).
 
 **Worker mode** (a long-lived, booted Octane app) serves **one** app per instance:
 statics are still routed per site, but every dynamic request hits the single booted

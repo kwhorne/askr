@@ -4466,3 +4466,338 @@ secret = "s3cret"
         "bookkeeping leaked over SSE: {public}"
     );
 }
+
+// --- [server.app]: an application Askr runs ---------------------------------------------
+
+/// A stand-in for a Laravel Rust binary, with its process model: the server binds
+/// `SERVER_HOST:SERVER_PORT` and answers `/up`; `queue:work` and `schedule:work` run until
+/// SIGTERM; `migrate` runs once. Everything it does goes to `FAKE_LOG`, one line each.
+/// It boots slowly on purpose, so a swap that did not wait for `/up` would show.
+const FAKE_APP: &str = r#"#!/usr/bin/env python3
+import os, sys, signal, time, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+base = os.environ["APP_BASE_PATH"]
+def note(line):
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(line + "\n")
+cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
+version = open(os.path.join(base, "version")).read().strip()
+pid = os.getpid()
+if cmd == "migrate":
+    note(f"migrate {version}")
+    sys.exit(1 if os.path.exists(os.path.join(base, "fail-migrate")) else 0)
+if cmd in ("queue:work", "schedule:work"):
+    note(f"{cmd} {version} {pid} start")
+    def stop(*_):
+        note(f"{cmd} {version} {pid} stop")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    while True:
+        time.sleep(1)
+time.sleep(0.5)
+up = 500 if os.path.exists(os.path.join(base, "never-up")) else 200
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        status, body = (up, b"up") if self.path == "/up" else (
+            200, f"version={version} pid={pid} base={base}".encode())
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+srv = ThreadingHTTPServer((os.environ["SERVER_HOST"], int(os.environ["SERVER_PORT"])), H)
+note(f"serve {version} {pid} start")
+def stop(*_):
+    note(f"serve {version} {pid} stop")
+    threading.Thread(target=srv.shutdown).start()
+signal.signal(signal.SIGTERM, stop)
+srv.serve_forever()
+"#;
+
+fn have_python() -> bool {
+    Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A release directory holding the fake app at `version`, plus `flags` (empty files such
+/// as `never-up`).
+fn fake_release(app: &std::path::Path, version: &str, flags: &[&str]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let rel = app.join("releases").join(version);
+    std::fs::create_dir_all(rel.join("public")).unwrap();
+    std::fs::write(rel.join("public/robots.txt"), "static\n").unwrap();
+    std::fs::write(rel.join("version"), version).unwrap();
+    let bin = rel.join("fake-app");
+    std::fs::write(&bin, FAKE_APP).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for f in flags {
+        std::fs::write(rel.join(f), "").unwrap();
+    }
+    rel
+}
+
+/// Point `app/current` at a release the way a deploy tool does: a new link renamed over
+/// the old one.
+fn point_current(app: &std::path::Path, version: &str) {
+    let tmp = app.join("current.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(app.join("releases").join(version), &tmp).unwrap();
+    std::fs::rename(&tmp, app.join("current")).unwrap();
+}
+
+fn alive(pid: i32) -> bool {
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+fn pid_in(body: &str) -> i32 {
+    body.split_whitespace()
+        .find_map(|w| w.strip_prefix("pid="))
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Lines of the fake app's log, for asserting on what ran.
+fn fake_log(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The whole life of an application Askr runs: it boots after its release command, a
+/// deploy swaps to the new build with no failed request, a build that never answers `/up`
+/// and one whose migration fails never take traffic, a crash is a pause, and a stop takes
+/// every process down with it.
+#[test]
+fn an_app_askr_runs_is_deployed_without_a_failed_request() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("managed-app");
+    let app = dir.join("app");
+    let log = dir.join("fake.log");
+    fake_release(&app, "1", &[]);
+    fake_release(&app, "2", &[]);
+    fake_release(&app, "3", &["never-up"]);
+    fake_release(&app, "4", &["fail-migrate"]);
+    point_current(&app, "1");
+    let release = |v: &str| std::fs::canonicalize(app.join("releases").join(v)).unwrap();
+
+    let mut s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "2"
+
+[server.app]
+command = "fake-app"
+queue = 2
+schedule = true
+release = ["migrate --force"]
+ready_timeout = 3
+drain = 3
+env = { FAKE_LOG = "{LOG}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LOG}", log.to_str().unwrap()),
+    );
+
+    // Booted: after its release command, from the release `current` named then.
+    let r = get(s.port, "/");
+    assert_eq!(r.status, 200, "{}\n{}", r.body, s.log_contents());
+    assert!(r.body.starts_with("version=1"), "{}", r.body);
+    assert!(
+        r.body.contains(&format!("base={}", release("1").display())),
+        "APP_BASE_PATH is the release, not the link: {}",
+        r.body
+    );
+    assert_eq!(
+        get(s.port, "/robots.txt").body,
+        "static\n",
+        "statics from the docroot"
+    );
+    wait_for("queue and scheduler", Duration::from_secs(5), || {
+        let l = fake_log(&log);
+        l.matches("queue:work 1").count() == 2 && l.contains("schedule:work 1")
+    });
+    let l = fake_log(&log);
+    assert!(
+        l.find("migrate 1").unwrap() < l.find("serve 1").unwrap(),
+        "release before serve:\n{l}"
+    );
+    let first_pid = pid_in(&r.body);
+
+    // A deploy under load: every request answered, by the old build until the new one is up.
+    let port = s.port;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let r = get(port, "/");
+                seen.push((r.status, r.body.chars().take(9).collect::<String>()));
+            }
+            seen
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    point_current(&app, "2");
+    s.signal(libc::SIGHUP);
+    wait_for("version 2", Duration::from_secs(10), || {
+        get(s.port, "/").body.starts_with("version=2")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = load.join().unwrap();
+    assert!(
+        seen.iter().all(|(st, _)| *st == 200),
+        "a request failed during the swap: {:?}",
+        seen.iter()
+            .filter(|(st, _)| *st != 200)
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        seen.iter().any(|(_, b)| b == "version=1"),
+        "the old build served while the new one booted"
+    );
+    wait_for(
+        "the old server to drain and exit",
+        Duration::from_secs(6),
+        || !alive(first_pid),
+    );
+    wait_for(
+        "queue and scheduler on the new build",
+        Duration::from_secs(6),
+        || {
+            let l = fake_log(&log);
+            l.matches("queue:work 1").count() == 4 // two starts, two stops
+            && l.matches("queue:work 2").count() == 2
+            && l.contains("schedule:work 2")
+        },
+    );
+    assert!(fake_log(&log).contains("migrate 2"));
+
+    // A build that never answers /up: started, given ready_timeout, stopped — unseen.
+    point_current(&app, "3");
+    s.signal(libc::SIGHUP);
+    wait_for("the bad build to be tried", Duration::from_secs(5), || {
+        fake_log(&log).contains("serve 3")
+    });
+    for _ in 0..10 {
+        let r = get(s.port, "/");
+        assert!(r.body.starts_with("version=2"), "{}", r.body);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let status = || -> serde_json::Value { serde_json::from_str(&s.admin_status()).unwrap() };
+    wait_for(
+        "the failed deploy to be reported",
+        Duration::from_secs(5),
+        || {
+            status()["apps"][0]["last_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("/up"))
+        },
+    );
+    assert_eq!(status()["apps"][0]["state"], "serving");
+
+    // A migration that fails: the new build never even starts.
+    point_current(&app, "4");
+    s.signal(libc::SIGHUP);
+    wait_for("the failed migration", Duration::from_secs(5), || {
+        fake_log(&log).contains("migrate 4")
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!fake_log(&log).contains("serve 4"), "{}", fake_log(&log));
+    assert!(get(s.port, "/").body.starts_with("version=2"));
+
+    // A crash: the same build comes back — not release 4, which `current` names now and
+    // whose migration never succeeded — and a request in the gap waits for it.
+    let before = pid_in(&get(s.port, "/").body);
+    unsafe { libc::kill(before, libc::SIGKILL) };
+    let r = get(s.port, "/");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.starts_with("version=2"), "{}", r.body);
+    assert_ne!(pid_in(&r.body), before);
+    assert_eq!(status()["apps"][0]["restarts"], 1);
+
+    // A stop takes every process of the application with it.
+    let pids: Vec<i32> = fake_log(&log)
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(2)?.parse().ok())
+        .collect();
+    let askr = s.child.take().unwrap();
+    unsafe { libc::kill(askr.id() as i32, libc::SIGTERM) };
+    let mut askr = askr;
+    let _ = askr.wait();
+    wait_for(
+        "every application process to exit",
+        Duration::from_secs(5),
+        || pids.iter().all(|p| !alive(*p)),
+    );
+}
+
+#[test]
+fn app_config_mistakes_are_refused_at_startup() {
+    for (bad, says) in [
+        (
+            "upstream = \"127.0.0.1:9\"\n[server.app]\ncommand = \"bin/app\"",
+            "both upstream and app",
+        ),
+        ("[server.app]\ncommand = \"bin/missing\"", "not found"),
+        (
+            "[server.app]\ncommand = \"public\"",
+            "not an executable file",
+        ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nenv = { SERVER_PORT = \"80\" }",
+            "which Askr chooses",
+        ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nrelease = [\" \"]",
+            "empty command",
+        ),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_dir("app-bad");
+        std::fs::create_dir_all(dir.join("app/public")).unwrap();
+        std::fs::create_dir_all(dir.join("app/bin")).unwrap();
+        let bin = dir.join("app/bin/app");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = dir.join("askr.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:{}\"\nroot = \"{}\"\n{bad}\n",
+                free_port(),
+                dir.join("app/public").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_askr"))
+            .args(["serve", "--config", cfg.to_str().unwrap()])
+            .output()
+            .expect("run askr");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{bad} should be refused");
+        assert!(err.contains(says), "{bad}: expected {says:?} in {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -3,7 +3,10 @@
 [Laravel Rust](https://laravel.com/rust/docs) compiles an application into one binary that
 is its own HTTP server: it listens on `127.0.0.1:8000`, speaks HTTP/1.1, and expects
 something in front of it to terminate TLS. Askr can be that front, for one such
-application or for several next to PHP sites on the same instance, with `upstream`.
+application or for several next to PHP sites on the same instance. It can also run the
+application, with its queue worker and scheduler, and deploy a new build with no failed
+request (`[server.app]` / `[site.app]`). Or you run the binary yourself and point
+`upstream` at it.
 
 > Laravel Rust is in beta (0.x). What this page says about it was checked against
 > `laravel-rust` 0.1.4, both its source and a running application.
@@ -18,10 +21,110 @@ application or for several next to PHP sites on the same instance, with `upstrea
 | **Forwarding headers** | `Host` is passed through unchanged, which is what the application's host check needs. `X-Forwarded-For`, `-Proto` and `-Host` are **set** by Askr, not appended to, so whatever a client claims is dropped (unless it came through one of your own `trusted_proxies`). |
 | **Compression** | Responses of a known length that the application didn't compress (it doesn't) get Brotli or gzip, and the `ETag` becomes weak. |
 | **Streaming** | Server-sent events and other responses without a known length pass through as they are produced. They are never buffered or compressed. |
-| **Restarts** | On SIGTERM the application stops accepting connections at once. Askr holds new requests and retries for `upstream_retry` seconds (default 10), so a restart is a pause, not a burst of `502`s. |
+| **Deploys** | With `[server.app]`, the new build starts beside the old one and takes traffic once `/up` answers. See [Let Askr run it](#let-askr-run-it). |
+| **Restarts** | On SIGTERM the application stops accepting connections at once. Askr holds new requests and retries for `upstream_retry` seconds (default 10), so a restart is a pause, not a burst of `502`s. A `GET` (or other idempotent request) that hits a connection the application dropped is sent once more. |
 | **The rest** | [Redirects](HOSTING.md#2-redirects--wwwapex-and-httphttps), [rate limits](CONFIGURATION.md#ratelimit), the access log and metrics work as they do for PHP. |
 
-## Configuration
+## Let Askr run it
+
+```toml
+[server]
+listen  = "0.0.0.0:443"
+root    = "/var/www/app/public"
+workers = "2"                       # only proxying: a couple of workers is plenty
+
+[server.app]
+command  = "app"                    # the binary, relative to the directory above root
+queue    = 2                        # `app queue:work` processes
+schedule = true                     # one `app schedule:work`
+release  = ["migrate --force"]      # run with the new build before it serves
+
+[acme]
+enabled = true
+domains = ["app.example.com"]
+```
+
+Next to PHP sites it is `[site.app]`, under the application's `[[site]]`:
+
+```toml
+[[site]]
+hosts = ["app.example.com"]
+root  = "/var/www/app/public"
+
+[site.app]
+command = "app"
+queue   = 1
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `command` | — | The binary. Relative to `dir` unless absolute. It must exist and be executable when Askr starts. |
+| `dir` | the directory above `root` | The application's base path: its working directory and `APP_BASE_PATH`. |
+| `queue` | `0` | `queue:work` processes to keep running. |
+| `schedule` | `false` | Keep one `schedule:work` running. It runs `schedule:run` every minute itself, so no cron entry is needed. |
+| `release` | `[]` | Commands run with the new build, in order, before it serves: `["migrate --force"]`. One that fails stops the deploy. |
+| `env` | — | Environment for every process, as a table: `env = { RUST_LOG = "info" }`. It comes on top of Askr's own environment and the application's `.env`. `SERVER_HOST` and `SERVER_PORT` are Askr's to set. |
+| `ready_timeout` | `30` | Seconds a new build gets to answer `/up`. |
+| `drain` | `25` | Seconds an old process gets to finish after SIGTERM, before SIGKILL. The application's own `SERVER_SHUTDOWN_TIMEOUT` is 20. |
+
+`upstream_timeout` and `upstream_retry` apply as they do to `upstream`. `upstream` and `app`
+can't both be set on the same server or site. `--cow` can't run applications.
+
+**How it starts.** Askr runs the `release` commands, then starts the binary with
+`SERVER_HOST=127.0.0.1`, `SERVER_PORT` set to a free port, and `APP_BASE_PATH`. It asks
+`/up` every 100 ms until it gets an answer below 500, and only then sends traffic to it.
+After that it starts the queue workers and the scheduler. The probe sends the site's first
+host as `Host` (`localhost` for `[server.app]`), and a `400` from the trusted-host check
+counts as up: the server is answering.
+
+**How a deploy works.** Put the new build in place, then reload as for PHP:
+`systemctl reload askr`, `kill -HUP`, or `POST /api/reload`.
+
+1. The `release` commands run with the new build. One that fails stops here.
+2. The new server starts on a new port, beside the old one, which keeps serving.
+3. When `/up` answers, every web worker sends new requests to the new port at once,
+   through shared memory. Nothing else is restarted.
+4. A second later the old server gets SIGTERM. It finishes what it is serving, and gets
+   SIGKILL only if it is still running after `drain`.
+5. The queue workers and the scheduler get SIGTERM, finish the job they hold, and are
+   started again from the new build.
+
+A build that does not answer `/up` within `ready_timeout` is stopped, and the running one
+keeps serving. So is a build whose `release` command fails. Either way, Askr logs why, and
+`GET /api/status` shows it under `apps[].last_error`. A reload that arrives during a
+release command waits for it rather than interrupting a migration.
+
+During the swap both builds run against the same database for a few seconds. Migrations
+have to work with the old code as well as the new, which is true of any zero-downtime
+deploy.
+
+**Release directories.** Each build runs in `dir` as it resolved when that build started.
+With `dir = "/var/www/app/current"` and `current` pointing at `releases/42`, the old server
+keeps reading `releases/41` until it exits, while the new one reads `releases/42`. If you
+replace the binary in place instead, use `mv`, not `cp`: a running executable can't be
+overwritten ("Text file busy"), but it can be renamed over. Reload right after:
+`schedule:work` starts each minute's `schedule:run` from its own executable, and on Linux
+that path reads `… (deleted)` once the file has been renamed over, so scheduled tasks fail
+until the reload replaces it. Release directories don't have this problem.
+
+**When it crashes.** Askr starts the same build again, from the same release directory,
+without its `release` commands. A request that arrives meanwhile waits up to
+`upstream_retry`. A build that keeps dying is restarted after 1, 2, 4… up to 30 seconds, and
+`apps[].restarts` counts it. Queue workers and the scheduler are restarted the same way. A
+crashing application never stops Askr or its other sites.
+
+**When Askr stops**, every process of the application gets SIGTERM and has `drain` seconds.
+On Linux the processes also get SIGTERM if Askr itself is killed.
+
+**Output.** The application's stdout and stderr go where Askr's go (the journal, under
+systemd). Each process runs in its own process group, so Ctrl+C in a terminal reaches Askr,
+which then stops the application in order.
+
+**Limits.** The processes inherit Askr's limits. Set `LimitNOFILE=65535` in Askr's unit:
+the binary doesn't raise its own limit, and running out shows up as "unable to open
+database file" rather than "too many open files".
+
+## Or run it yourself, with `upstream`
 
 One application per instance:
 
@@ -103,10 +206,10 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-Run `queue:work` and `schedule:run` from the same binary in their own units or timers, as
-the [Laravel Rust deployment guide](https://laravel.com/rust/docs/deployment) describes.
+Run `queue:work` and `schedule:work` from the same binary in their own units, as the
+[Laravel Rust deployment guide](https://laravel.com/rust/docs/deployment) describes.
 
-## Deploys and restarts
+### Deploys and restarts
 
 `systemctl restart app` stops the old process (it finishes what it is serving, up to
 `SERVER_SHUTDOWN_TIMEOUT`) and then starts the new one. From the moment the old process
@@ -181,5 +284,7 @@ channels yet (see [Features](FEATURES.md#limits)).
 - **WebSocket passthrough.** `Upgrade` requests are not forwarded to the application.
 - **The response cache** applies to PHP only. Upstream responses are never stored.
 - **HTTPS or Unix-socket upstreams.** The application serves neither.
-- **Supervising the binary.** Askr does not start or restart the application itself yet.
-  Use systemd as above.
+- **Reloading one application.** A reload deploys every application and rolls every PHP
+  worker. There is no per-site reload yet.
+- **A hung application.** Askr restarts a process that exits. It does not yet notice one
+  that is still running but has stopped answering `/up`.
