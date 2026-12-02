@@ -45,6 +45,7 @@ use crate::rcache;
 
 mod cache_policy;
 mod esi;
+mod proxy;
 mod sse;
 mod statics;
 mod trust;
@@ -61,6 +62,7 @@ use statics::{sanitize, serve_static, static_forbidden};
 use trust::client_ip;
 use why::Step;
 
+pub use proxy::{defaults as proxy_defaults, Upstream};
 pub use trust::{client_ip_from, parse_cidr, peer_is_trusted, Cidr};
 
 /// Response body: buffered (Full) or streaming (SSE / files), unified as a box.
@@ -188,6 +190,9 @@ pub struct Config {
     pub ratelimits: Vec<crate::config::RateLimitRule>,
     /// Proxies whose `X-Forwarded-For` may be believed.
     pub trusted_proxies: Vec<Cidr>,
+    /// `[server] upstream`: forward what the docroot doesn't hold to this HTTP server
+    /// instead of running PHP.
+    pub upstream: Option<Arc<Upstream>>,
 }
 
 /// A virtual host: its docroot + front controller, matched by `hosts`.
@@ -198,6 +203,8 @@ pub struct Site {
     pub front_controller: PathBuf,
     /// `[[site]] app_id`, when it has one.
     pub app_id: Option<String>,
+    /// `[[site]] upstream`: this site's HTTP application server, when it is not PHP.
+    pub upstream: Option<Arc<Upstream>>,
 }
 
 impl Config {
@@ -225,6 +232,17 @@ impl Config {
             }
         }
         (&self.docroot, &self.front_controller)
+    }
+
+    /// The upstream that serves a request `Host`, when its site is proxied rather than
+    /// PHP — resolved by the same matching as [`Config::site_for`].
+    pub fn upstream_for(&self, host: &str) -> Option<&Arc<Upstream>> {
+        for s in &self.sites {
+            if s.hosts.iter().any(|h| host_matches(host, h)) {
+                return s.upstream.as_ref();
+            }
+        }
+        self.upstream.as_ref()
     }
 }
 
@@ -723,11 +741,19 @@ where
     // Virtual host: this request's docroot + front controller (a matching
     // `[[site]]`, or the default single site).
     let (docroot, front_controller) = config.site_for(&host);
+    let upstream = config.upstream_for(&host);
+    // What serves a request the docroot has no file for: the upstream, or PHP's front
+    // controller — as `askr why` names it in the `site` and `route` steps.
+    let backend = || match upstream {
+        Some(u) => format!("upstream {}", u.targets().join(", ")),
+        None => front_controller.display().to_string(),
+    };
+    let dynamic = || match upstream {
+        Some(_) => backend(),
+        None => format!("PHP ({})", backend()),
+    };
     why::note(|| {
-        let step = Step::new(
-            "site",
-            format!("{} ({})", docroot.display(), front_controller.display()),
-        );
+        let step = Step::new("site", format!("{} ({})", docroot.display(), backend()));
         match config
             .sites
             .iter()
@@ -782,12 +808,12 @@ where
             }
         }
         why::note(|| {
-            Step::new("route", format!("PHP ({})", front_controller.display()))
+            Step::new("route", dynamic())
                 .because(format!("no file /{} in the docroot", rel.display()))
         });
     } else {
         why::note(|| {
-            let step = Step::new("route", format!("PHP ({})", front_controller.display()));
+            let step = Step::new("route", dynamic());
             if rel.as_os_str().is_empty() {
                 step
             } else {
@@ -797,6 +823,35 @@ where
                 ))
             }
         });
+    }
+
+    // Upstream site: everything the docroot doesn't hold goes to the application's own
+    // HTTP server. The response cache, ESI and PHP's request plumbing are PHP's and stay
+    // out of it. One exception: a Pusher trigger is Askr's own endpoint, and falls
+    // through to it below even here — that is how such an application publishes to the
+    // WebSocket clients Askr holds.
+    if let Some(up) = upstream {
+        let pusher_trigger = rt.pusher_enabled
+            && req.method() == Method::POST
+            && pusher::is_trigger(req.uri().path());
+        if !pusher_trigger {
+            let response = proxy::forward(
+                req,
+                up,
+                &proxy::Ctx {
+                    peer,
+                    authority: &authority,
+                    https: config.https,
+                    trusted_proxies: &config.trusted_proxies,
+                    max_body_size: config.max_body_size,
+                    accept_encoding: &accept_encoding,
+                },
+            )
+            .await;
+            why::note(|| Step::new("upstream", response.status().as_u16().to_string()));
+            finish(&rt, &response, t_start, 0);
+            return Ok(response);
+        }
     }
 
     // --- response cache: read before touching PHP (#1) -----------------

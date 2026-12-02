@@ -5,6 +5,22 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ## Unreleased
 
+### Added
+
+- **`upstream`** on `[server]` and `[[site]]`: forward every request the docroot has no
+  file for to an HTTP server instead of running PHP. This is for applications that are
+  their own server, Laravel Rust first ([docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md)).
+  Askr serves files from `root` itself, and forwards everything else over a pooled HTTP/1.1
+  keep-alive connection.
+  - `Host` is passed through. `X-Forwarded-For`, `-Proto` and `-Host` are set rather than
+    appended to, so a client can't forge them past Askr.
+  - Responses of a known length are compressed. Event streams pass through unbuffered.
+  - A connection the upstream refuses (it is restarting) is retried for
+    `upstream_retry` seconds (default 10) before Askr answers `502`, so a restart is a
+    pause rather than an error.
+  - `upstream_timeout` (default 60) bounds the wait for response headers (`504`).
+  - A site with `upstream` needs no `index.php`.
+
 ## 1.9.8 — 2026-11-09
 
 A maintenance release: the compression libraries behind gzip and Brotli responses, and

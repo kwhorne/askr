@@ -3969,3 +3969,228 @@ fn config_file_with_conflicting_flags_is_refused() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- upstream sites -------------------------------------------------------
+
+/// A stand-in for an application that is its own HTTP server (Laravel Rust): it answers
+/// every request with what it received — request line, headers, body — so a test can see
+/// exactly what Askr forwarded. `Connection: close` on every reply, so Askr never holds a
+/// pooled connection to a listener the test stops.
+struct EchoUpstream {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EchoUpstream {
+    fn start(port: u16) -> EchoUpstream {
+        // The port may still be held for a moment by the listener a restart just dropped.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => break l,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("echo upstream could not bind {port}: {e}"),
+            }
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut conn) = conn else { continue };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let reply = format!("UPSTREAM\n{head}\nBODY:{}", String::from_utf8_lossy(&body));
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        EchoUpstream {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stop listening: from here on, connections to the port are refused.
+    fn stop(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port)); // wake the accept
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn an_upstream_site_gets_forwarding_headers_it_can_trust() {
+    let up = EchoUpstream::start(free_port());
+    // No index.php: an upstream application needs no PHP entry point.
+    let s = Server::start(
+        "upstream",
+        &[("build/app.js", "console.log(1)")],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+upstream = "127.0.0.1:{UP}"
+"#
+        .replace("{UP}", &up.port.to_string()),
+    );
+
+    // A client lying about who it is: none of it may reach the application.
+    let r = request(
+        s.port,
+        "GET",
+        "/hello?x=1",
+        &[
+            ("Host", "app.test"),
+            ("X-Forwarded-For", "6.6.6.6"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-Host", "evil.test"),
+            ("Forwarded", "for=6.6.6.6"),
+        ],
+    );
+    assert_eq!(r.status, 200, "{}", s.log_contents());
+    let seen = r.body.to_ascii_lowercase();
+    assert!(
+        seen.starts_with("upstream\nget /hello?x=1 http/1.1"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("host: app.test\r\n"),
+        "Host must pass through: {seen}"
+    );
+    assert!(seen.contains("x-forwarded-for: 127.0.0.1\r\n"), "{seen}");
+    assert!(seen.contains("x-forwarded-proto: http\r\n"), "{seen}");
+    assert!(seen.contains("x-forwarded-host: app.test\r\n"), "{seen}");
+    assert!(
+        !seen.contains("6.6.6.6") && !seen.contains("evil.test"),
+        "{seen}"
+    );
+    assert!(!seen.contains("\r\nforwarded:"), "{seen}");
+
+    // A file in the docroot is Askr's to serve; the application never sees it.
+    let r = get(s.port, "/build/app.js");
+    assert_eq!(r.body, "console.log(1)");
+    assert!(r
+        .header("cache-control")
+        .unwrap_or("")
+        .contains("immutable"));
+
+    // The body goes through.
+    let r = request_with_body(
+        s.port,
+        "POST",
+        "/form",
+        &[("Content-Type", "text/plain")],
+        "a=1&b=2",
+    );
+    assert!(r.body.ends_with("BODY:a=1&b=2"), "{}", r.body);
+
+    up.stop();
+}
+
+/// The gap nginx answers with 502s: an application that stops accepting on SIGTERM and
+/// is started again by its supervisor. Askr holds the request and retries until it is
+/// back; only an upstream that stays down past `upstream_retry` gets a 502.
+#[test]
+fn a_restarting_upstream_is_a_pause_not_a_502() {
+    let port = free_port();
+    let up = EchoUpstream::start(port);
+    let s = Server::start(
+        "upstream-restart",
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+upstream = "127.0.0.1:{UP}"
+upstream_retry = 3
+"#
+        .replace("{UP}", &port.to_string()),
+    );
+    assert_eq!(get(s.port, "/").status, 200);
+
+    up.stop();
+    let back = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        EchoUpstream::start(port)
+    });
+    let t0 = Instant::now();
+    let r = request(s.port, "POST", "/during-restart", &[]);
+    assert_eq!(r.status, 200, "{}\n{}", r.body, s.log_contents());
+    assert!(r.body.starts_with("UPSTREAM"), "{}", r.body);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(800),
+        "it waited for the restart"
+    );
+
+    back.join().unwrap().stop();
+    let t0 = Instant::now();
+    let r = request(s.port, "GET", "/gone", &[]);
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert!(r.body.contains("unreachable"), "{}", r.body);
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "gave up after upstream_retry"
+    );
+}
+
+#[test]
+fn upstream_config_mistakes_are_refused_at_startup() {
+    for (bad, says) in [
+        (
+            r#"upstream = "https://127.0.0.1:9""#,
+            "https upstreams are not supported",
+        ),
+        (r#"upstream = "127.0.0.1""#, "has no port"),
+        (r#"upstream_retry = 5"#, "but no upstream"),
+    ] {
+        let dir = unique_dir("upstream-bad");
+        let cfg = dir.join("askr.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:{}\"\nroot = \"{}\"\n{bad}\n",
+                free_port(),
+                dir.join("app").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_askr"))
+            .args(["serve", "--config", cfg.to_str().unwrap()])
+            .output()
+            .expect("run askr");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{bad} should be refused");
+        assert!(err.contains(says), "{bad}: expected {says:?} in {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -24,6 +24,7 @@ requests against it, eliminating per-request framework bootstrap.
 | [Hosting multiple domains](HOSTING.md) | Virtual hosts (`[[site]]`), redirects (www→apex, http→https), multi-domain TLS. |
 | [Stability & compatibility](STABILITY.md) | The 1.0 compatibility contract: stable surfaces + deprecation policy. |
 | [**Laravel setup**](LARAVEL.md) | **Recommended Laravel guide** — `composer require kwhorne/askr-laravel`, `.env`, runner scripts, queue/scheduler/broadcasting, durable L2, production checklist. |
+| [Laravel Rust](LARAVEL-RUST.md) | Askr in front of a Laravel Rust binary (`upstream`): TLS, static files, compression, trustworthy forwarding headers, restarts without 502s. |
 | [Worker mode](WORKER_MODE.md) | Boot-once-serve-many, the Laravel worker script, per-request state reset, writing your own worker. |
 | [Power features](FEATURES.md) | Response cache + tag invalidation, coalescing, Pusher WS, `askr_defer`, CoW autoscaling, record/replay, fork test runner. |
 | [Auto-TLS (ACME)](AUTOTLS.md) | Obtain + renew Let's Encrypt certs over HTTP-01 (`--acme`) — no proxy. |
