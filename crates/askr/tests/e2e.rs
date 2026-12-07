@@ -3972,6 +3972,132 @@ fn config_file_with_conflicting_flags_is_refused() {
 
 // --- upstream sites -------------------------------------------------------
 
+/// The egress proxy: a request to `/{route}/…` reaches the route's target and nothing
+/// else, with the key from its file in place of whatever the client sent, and without the
+/// client's cookies or origin. A rotated key is read again on reload; a missing one is a
+/// 503. On Linux, PHP cannot read the key file.
+#[test]
+fn the_egress_proxy_adds_a_key_php_cannot_read() {
+    let echo = EchoUpstream::start(free_port());
+    let keys = unique_dir("egress-keys");
+    let key = keys.join("openai.key");
+    std::fs::write(&key, "sk-egress-test-first\n").unwrap();
+    let egress_port = free_port();
+    let dir = unique_dir("egress");
+    let s = Server::start_in(
+        dir.clone(),
+        &[(
+            "index.php",
+            "<?php $k = @file_get_contents($_GET['f'] ?? ''); \
+             echo $k === false ? 'unreadable' : 'read';",
+        )],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+
+[egress]
+listen = "127.0.0.1:{EGRESS}"
+
+[[egress.route]]
+name = "openai"
+target = "http://127.0.0.1:{ECHO}"
+secret_file = "{KEY}"
+"#
+        .replace("{EGRESS}", &egress_port.to_string())
+        .replace("{ECHO}", &echo.port.to_string())
+        .replace("{KEY}", key.to_str().unwrap()),
+    );
+    let via = |path: &str, headers: &[(&str, &str)]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = request_with_body(egress_port, "POST", path, headers, r#"{"model":"x"}"#);
+            if r.status != 0 || Instant::now() >= deadline {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let r = via(
+        "/openai/v1/responses?stream=true",
+        &[
+            ("Authorization", "Bearer what-php-thinks"),
+            ("Cookie", "laravel_session=abc"),
+            ("X-Forwarded-For", "203.0.113.9"),
+            ("Content-Type", "application/json"),
+        ],
+    );
+    assert_eq!(r.status, 200, "{}\n{}", r.body, s.log_contents());
+    let seen = r.body.to_ascii_lowercase();
+    assert!(
+        r.body.contains("POST /v1/responses?stream=true "),
+        "{}",
+        r.body
+    );
+    assert!(
+        seen.contains("authorization: bearer sk-egress-test-first"),
+        "{}",
+        r.body
+    );
+    assert!(
+        !seen.contains("what-php-thinks"),
+        "the client's own credentials: {}",
+        r.body
+    );
+    assert!(!seen.contains("laravel_session"), "cookies: {}", r.body);
+    assert!(
+        !seen.contains("203.0.113.9"),
+        "the client's origin: {}",
+        r.body
+    );
+    assert!(
+        seen.contains(&format!("host: 127.0.0.1:{}", echo.port)),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains(r#"BODY:{"model":"x"}"#), "{}", r.body);
+
+    // Nowhere but the route's target.
+    assert_eq!(via("/openai/v1/../../admin", &[]).status, 400);
+    assert_eq!(via("/openai/v1/%2e%2e/x", &[]).status, 400);
+    assert_eq!(via("/stripe/v1/charges", &[]).status, 404);
+
+    // A rotated key is read again on reload.
+    std::fs::write(&key, "sk-egress-test-second").unwrap();
+    s.signal(libc::SIGHUP);
+    wait_for("the rotated key", Duration::from_secs(5), || {
+        via("/openai/v1/x", &[])
+            .body
+            .contains("sk-egress-test-second")
+    });
+    // And a key that is gone is a 503, not a request without one.
+    std::fs::remove_file(&key).unwrap();
+    s.signal(libc::SIGHUP);
+    wait_for("the missing key", Duration::from_secs(5), || {
+        via("/openai/v1/x", &[]).status == 503
+    });
+
+    let st: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    let route = &st["egress"][0];
+    assert_eq!(route["name"], "openai", "{st}");
+    assert_eq!(route["secret"], "missing", "{st}");
+    assert!(route["forwarded"].as_u64().unwrap() >= 2, "{st}");
+    assert!(route["refused"].as_u64().unwrap() >= 1, "{st}");
+
+    // PHP can't read the key file where Landlock can hide it.
+    std::fs::write(&key, "sk-egress-test-third").unwrap();
+    let r = get(s.port, &format!("/?f={}", key.to_str().unwrap()));
+    if cfg!(target_os = "linux") {
+        assert_eq!(r.body, "unreadable", "{}", s.log_contents());
+    }
+    let _ = std::fs::remove_dir_all(&keys);
+}
+
 /// A stand-in for an application that is its own HTTP server (Laravel Rust): it answers
 /// every request with what it received — request line, headers, body — so a test can see
 /// exactly what Askr forwarded. `Connection: close` on every reply, so Askr never holds a

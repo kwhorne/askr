@@ -191,6 +191,8 @@ the network part — `missing` says which), or `none`.
 - Sidecars (queue/scheduler) are **not** sandboxed — queue jobs may legitimately
   shell out; only the internet-facing web workers are hardened. Applications Askr runs
   have their own sandbox, above.
+- The [egress proxy](EGRESS.md) keeps API keys out of PHP altogether, and hides their
+  files from the workers with the same Landlock rules, with or without `sandbox`.
 - The [output guard](OUTPUT-GUARD.md) is the other half: it keeps the application's
   secrets out of its responses.
 - Combine with the non-root systemd unit + capabilities in [UBUNTU.md](UBUNTU.md)

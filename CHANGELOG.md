@@ -50,6 +50,17 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   `user_id` 128 bytes, `user_info` 1 KB, 100 members per channel. Members are per
   instance. See [docs/FEATURES.md](docs/FEATURES.md#presence-channels).
 
+- **Egress proxy** (`[[egress.route]]`): API keys PHP never sees. The application calls
+  `http://127.0.0.1:9180/{route}/…`, and Askr adds the key from `secret_file` and sends
+  the request to the route's `target`, and nowhere else. The client's own credentials,
+  cookies and origin are dropped, and responses stream. The proxy is a process of its
+  own that reads the key files itself, is not dumpable, and is the only process that
+  can read them: workers and applications Askr runs have them hidden with Landlock,
+  `sandbox` or not, and a key file inside anything PHP must read is refused at startup.
+  A reload re-reads the keys. Without Landlock Askr warns, and `required = true` refuses
+  to start. `/api/status` counts each route under `egress`. See
+  [docs/EGRESS.md](docs/EGRESS.md).
+
 ### Security
 
 - Dependencies updated past four RustSec advisories: `serde_json` 1.0.157

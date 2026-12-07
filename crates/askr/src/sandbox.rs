@@ -168,6 +168,32 @@ pub fn apply(cfg: &SandboxConfig) -> Report {
     report
 }
 
+/// Landlock alone, for a worker that runs without `sandbox`: keep it from reading `hide`
+/// (the egress proxy's key files) and other processes' `/proc` entries, and restrict
+/// nothing else. Returns whether the kernel enforced it.
+#[cfg(target_os = "linux")]
+pub fn hide_only(hide: Vec<PathBuf>, reallow: Vec<PathBuf>) -> bool {
+    let cfg = SandboxConfig {
+        write_paths: Vec::new(),
+        hide,
+        reallow,
+        required: false,
+    };
+    match landlock_restrict(&cfg) {
+        Ok(Enforced::Fully | Enforced::Partially) => true,
+        Ok(Enforced::Not) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, "landlock: could not hide the egress key files");
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hide_only(_hide: Vec<PathBuf>, _reallow: Vec<PathBuf>) -> bool {
+    false
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn apply(_cfg: &SandboxConfig) -> Report {
     tracing::warn!("--sandbox is only enforced on Linux; ignored on this OS");

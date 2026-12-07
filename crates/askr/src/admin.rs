@@ -42,6 +42,8 @@ pub struct Info {
     /// The applications Askr runs, by name (as `/api/status` shows it) and slot, for
     /// `POST /api/reload?app=NAME`.
     pub apps: Vec<(String, usize)>,
+    /// `[egress]`, for its routes' counters.
+    pub egress: Option<Arc<crate::egress::Settings>>,
 }
 
 /// Start the admin server on its own thread. Never blocks the caller.
@@ -531,6 +533,7 @@ fn status_json(info: &Info) -> String {
         apps: crate::managed::status(),
         sandbox,
         output_guard,
+        egress: info.egress.as_deref().map(crate::egress::status),
         pids: s.pids,
         workers,
     })
@@ -702,6 +705,9 @@ struct StatusDoc {
     /// Absent when the output guard is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     output_guard: Option<GuardDoc>,
+    /// The egress proxy's routes. Absent without `[egress]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    egress: Option<Vec<crate::egress::RouteStatus>>,
     workers: Vec<WorkerDoc>,
     pids: Vec<i32>,
 }
@@ -1363,6 +1369,7 @@ mod tests {
             sandbox_hide: Vec::new(),
             output_guard: false,
             apps: Vec::new(),
+            egress: None,
         };
         let doc: serde_json::Value =
             serde_json::from_str(&status_json(&info)).expect("the status document must parse");
@@ -1400,6 +1407,7 @@ mod tests {
             sandbox_hide: vec!["/home".into()],
             output_guard: true,
             apps: Vec::new(),
+            egress: None,
         };
         for (name, body) in [
             ("status", status_json(&info)),

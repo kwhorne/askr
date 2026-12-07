@@ -39,13 +39,19 @@ pub fn run_worker(
     // Harden the worker (Linux) FIRST, before spawning the PHP/tokio threads —
     // seccomp (all-threads) + Landlock are inherited by every thread we create,
     // so the filter also covers the thread PHP runs on (where an exploit lives).
+    // The egress proxy's key files are hidden from every worker, sandboxed or not.
+    let keys = crate::egress::hidden(config.egress.as_deref());
     if config.sandbox {
+        let mut hide = config.sandbox_hide.clone();
+        hide.extend(keys);
         crate::sandbox::apply_or_refuse(&crate::sandbox::SandboxConfig {
             write_paths: config.sandbox_write.clone(),
-            hide: config.sandbox_hide.clone(),
+            hide,
             reallow: crate::sandbox::worker_reallow(&config),
             required: config.sandbox_required,
         });
+    } else {
+        crate::egress::hide_here(&config);
     }
 
     // Boot the interpreter (its own dedicated thread) before the runtime.

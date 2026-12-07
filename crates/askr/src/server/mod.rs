@@ -203,6 +203,8 @@ pub struct Config {
     /// Applications Askr runs itself (`[server.app]`, `[site.app]`); their sites'
     /// `upstream` reads the port each serves on from shared memory.
     pub apps: Vec<crate::managed::App>,
+    /// `[egress]`: the proxy that adds API keys to the application's outgoing requests.
+    pub egress: Option<Arc<crate::egress::Settings>>,
 }
 
 /// A virtual host: its docroot + front controller, matched by `hosts`.

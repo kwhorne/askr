@@ -17,6 +17,7 @@ mod cgi;
 mod compress;
 mod config;
 mod doctor;
+mod egress;
 mod esi;
 mod explain;
 mod ffi;
@@ -773,6 +774,7 @@ fn main() -> anyhow::Result<()> {
                     // Config-file only (table-valued).
                     redirect: Vec::new(),
                     ratelimit: Vec::new(),
+                    egress: Default::default(),
                     // The CLI has no `[[site]]` — virtual hosts are config-file only — so
                     // there is exactly one application and the sidecars share its docroot.
                     site: Vec::new(),
@@ -787,6 +789,7 @@ fn main() -> anyhow::Result<()> {
                     upstream: None,
                     apps: Vec::new(),
                     pusher_apps: Vec::new(),
+                    egress: None,
                     sites: Vec::new(),
                     workers,
                     max_body_size: max_body_size_n,
@@ -894,6 +897,10 @@ fn main() -> anyhow::Result<()> {
             }
             if config.pusher {
                 presence::init(); // who is in each presence channel, for every worker
+            }
+            if let Some(e) = &config.egress {
+                egress::preflight(e)?;
+                egress::init(); // its counters, for the admin plane
             }
             if !config.ratelimits.is_empty() {
                 // One shared bucket table: a limit must hold across the whole fleet,
@@ -1064,6 +1071,7 @@ fn main() -> anyhow::Result<()> {
                 || admin_listen.is_some()
                 || has_sidecars
                 || !config.apps.is_empty()
+                || config.egress.is_some()
                 || acme;
             if cow {
                 anyhow::ensure!(
@@ -1074,6 +1082,11 @@ fn main() -> anyhow::Result<()> {
                     config.apps.is_empty(),
                     "--cow cannot run [server.app] / [site.app]: the CoW template has no \
                      supervisor for them. Run without --cow."
+                );
+                anyhow::ensure!(
+                    config.egress.is_none(),
+                    "--cow cannot run the [egress] proxy: the CoW template has no supervisor \
+                     for it. Run without --cow."
                 );
                 if admin_listen.is_some() || has_sidecars {
                     tracing::warn!("--cow: admin plane and sidecars are unavailable in CoW mode");
