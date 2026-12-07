@@ -22,6 +22,14 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   `/api/status` reports what each application got under `apps[].sandbox`. See
   [docs/SANDBOX.md](docs/SANDBOX.md#applications-askr-runs).
 
+### Security
+
+- Dependencies updated past four RustSec advisories: `serde_json` 1.0.157
+  (RUSTSEC-2026-0650, a stack overflow parsing untrusted JSON — Askr parses the frames
+  WebSocket clients send to the Pusher endpoint, so one client could crash a worker;
+  RUSTSEC-2026-0649), `url` 2.5.9 (RUSTSEC-2026-0592) and, in the HTTP/3 build,
+  `quinn-udp` 0.5.16 (RUSTSEC-2026-0538).
+
 ## 1.10.1 — 2026-12-02
 
 Fixes found in an outside review of 1.10.0. The one that matters most: a broadcast event
