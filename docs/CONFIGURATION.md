@@ -428,6 +428,9 @@ secret_file = "/etc/askr/keys/openai"    # outside the application; chmod 600
 | `header` | string | `Authorization` | The header the key goes in. |
 | `value` | string | `Bearer {secret}` | The header's value. |
 | `timeout` | integer | `300` | Seconds to wait for the response headers. |
+| `paths` | list | any | Path prefixes on `target` the route allows, each with what lies below it. Else `403`. |
+| `methods` | list | any | Methods the route allows, in capitals. Else `405`. |
+| `rate` | integer | — | Requests a minute, with bursts up to as many. Over it: `429` with `Retry-After`. |
 
 ### `[record]`
 

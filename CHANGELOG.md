@@ -58,7 +58,10 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   can read them: workers and applications Askr runs have them hidden with Landlock,
   `sandbox` or not, and a key file inside anything PHP must read is refused at startup.
   A reload re-reads the keys. Without Landlock Askr warns, and `required = true` refuses
-  to start. `/api/status` counts each route under `egress`. See
+  to start. A route can be held to `paths` (prefixes on the API), `methods` and a `rate`
+  (requests a minute: `403`, `405` and `429` with `Retry-After`), so a compromised
+  application can do no more with the API than the application needs. Every call is
+  logged; `/api/status` counts each route under `egress`. See
   [docs/EGRESS.md](docs/EGRESS.md).
 
 ### Security
