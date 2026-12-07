@@ -4526,6 +4526,8 @@ class H(BaseHTTPRequestHandler):
             status, body = 200, try_read("/" + self.path[len("/try-read/"):])
         elif self.path.startswith("/try-connect/"):
             status, body = 200, try_connect(int(self.path[len("/try-connect/"):]))
+        elif self.path == "/up" and os.path.exists(os.path.join(base, "sick")):
+            status, body = 500, b"database down"
         else:
             status, body = (up, b"up") if self.path == "/up" else (
                 200, f"version={version} pid={pid} base={base}".encode())
@@ -4809,6 +4811,18 @@ fn app_config_mistakes_are_refused_at_startup() {
             "[server.app]\ncommand = \"bin/app\"\nsandbox_connect = [0]",
             "port 0",
         ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nhealth_interval = 0\nhealth_failures = 2",
+            "turns the check off",
+        ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nhealth_failures = 0",
+            "from 1 to 100",
+        ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nhealth_timeout = 0",
+            "health_timeout must be at least 1",
+        ),
     ] {
         use std::os::unix::fs::PermissionsExt;
         let dir = unique_dir("app-bad");
@@ -4836,6 +4850,93 @@ fn app_config_mistakes_are_refused_at_startup() {
         assert!(err.contains(says), "{bad}: expected {says:?} in {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A server that is running but no longer answers — here stopped with SIGSTOP, as a
+/// deadlock looks from outside — is replaced by the same build, and the hung process is
+/// killed. A `500` from `/up` is an answer, and changes nothing.
+#[test]
+fn a_hung_app_is_replaced_and_a_sick_one_is_left_alone() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("hung-app");
+    let app = dir.join("app");
+    let log = dir.join("fake.log");
+    let rel = fake_release(&app, "1", &[]);
+    point_current(&app, "1");
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+queue = 1
+drain = 2
+health_interval = 1
+health_timeout = 1
+health_failures = 2
+env = { FAKE_LOG = "{LOG}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LOG}", log.to_str().unwrap()),
+    );
+    let status = || -> serde_json::Value { serde_json::from_str(&s.admin_status()).unwrap() };
+    let r = get(s.port, "/");
+    assert_eq!(r.status, 200, "{}\n{}", r.body, s.log_contents());
+    let first = pid_in(&r.body);
+    wait_for("the queue worker", Duration::from_secs(5), || {
+        fake_log(&log).contains("queue:work 1")
+    });
+
+    // Sick, not hung: /up says 500 for several checks, and the same process serves on.
+    std::fs::write(rel.join("sick"), "").unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        pid_in(&get(s.port, "/").body),
+        first,
+        "{}",
+        s.log_contents()
+    );
+    assert_eq!(status()["apps"][0]["hangs"], 0);
+    std::fs::remove_file(rel.join("sick")).unwrap();
+
+    // Hung: the process lives, the port accepts, nothing answers.
+    unsafe { libc::kill(first, libc::SIGSTOP) };
+    wait_for("a replacement to serve", Duration::from_secs(15), || {
+        let st = status();
+        st["apps"][0]["hangs"] == 1 && st["apps"][0]["pid"].as_i64() != Some(first as i64)
+    });
+    let r = get(s.port, "/");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.starts_with("version=1"), "{}", r.body);
+    assert_ne!(pid_in(&r.body), first);
+    let st = status();
+    assert_eq!(st["apps"][0]["restarts"], 0, "a hang is not a crash: {st}");
+    assert!(
+        st["apps"][0]["last_error"].is_null(),
+        "cleared once the replacement serves: {st}"
+    );
+    wait_for(
+        "the hung process to be killed",
+        Duration::from_secs(8),
+        || !alive(first),
+    );
+    assert!(
+        s.log_contents().contains("stopped answering /up"),
+        "{}",
+        s.log_contents()
+    );
+    // The queue worker is the same build and was never touched.
+    assert_eq!(fake_log(&log).matches("queue:work 1").count(), 1);
 }
 
 /// A reload drains every worker. A WebSocket on one is told so — `1001 going away` —

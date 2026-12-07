@@ -12,6 +12,13 @@
 //! after `drain`. A build that fails a release command or never answers is stopped, and the
 //! running one keeps serving: a bad deploy never takes traffic.
 //!
+//! While a build serves, `/up` is asked every `health_interval`. A server that is still
+//! running but has stopped answering — a deadlock, a stuck event loop, a process stopped
+//! with SIGSTOP — is replaced the way a crash is: the same build starts beside it, takes
+//! the port once it answers, and the hung one is drained and killed. Only silence counts:
+//! a `500` from `/up` (Laravel's answer when the database is down) is the server speaking,
+//! and a new process would not fix what it reports.
+//!
 //! `queue:work` and `schedule:work` are supervised and replaced on a deploy the same way;
 //! both finish the work they hold on SIGTERM.
 //!
@@ -38,6 +45,20 @@ pub mod defaults {
     /// Seconds an old process gets to finish after SIGTERM. Laravel Rust's own
     /// `SERVER_SHUTDOWN_TIMEOUT` is 20.
     pub const DRAIN: u64 = 25;
+    /// Seconds between `/up` checks of the server that is serving.
+    pub const HEALTH_INTERVAL: u64 = 10;
+    /// Seconds one check waits for an answer.
+    pub const HEALTH_TIMEOUT: u64 = 5;
+    /// Checks in a row without an answer before the server is replaced.
+    pub const HEALTH_FAILURES: u32 = 3;
+}
+
+/// `health_*`: how the serving server is watched for hanging.
+#[derive(Debug, Clone, Copy)]
+pub struct Health {
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub failures: u32,
 }
 
 /// Seconds between a swap and the old server's SIGTERM, so a request that read the old
@@ -69,6 +90,8 @@ pub struct App {
     pub drain: Duration,
     /// `Host` for the `/up` probe, so the application's trusted-host check is satisfied.
     pub probe_host: String,
+    /// `None` with `health_interval = 0`.
+    pub health: Option<Health>,
     /// `sandbox_write` / `sandbox_connect`: Landlock for every process of it.
     pub sandbox: Option<crate::sandbox::ChildSandbox>,
 }
@@ -175,6 +198,8 @@ pub struct Status {
     pub uptime_secs: Option<u64>,
     /// Times the server died without being asked to.
     pub restarts: u64,
+    /// Times the server stopped answering `/up` and was replaced.
+    pub hangs: u64,
     /// A deploy in progress: `release` or `starting`.
     pub deploying: Option<&'static str>,
     pub queue_workers: usize,
@@ -233,6 +258,17 @@ struct Web {
     since: Instant,
 }
 
+const ASKING: u8 = 0;
+const ANSWERED: u8 = 1;
+const SILENT: u8 = 2;
+
+/// One `/up` check of the serving server, in flight.
+struct Check {
+    port: u16,
+    result: Arc<AtomicU8>,
+    deadline: Instant,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Queue,
@@ -278,6 +314,13 @@ struct Running {
     delay: Duration,
     last_error: Option<String>,
     sandbox: Option<crate::sandbox::ChildEnforcement>,
+    check: Option<Check>,
+    next_check: Instant,
+    /// Checks in a row the serving server did not answer.
+    unanswered: u32,
+    /// The rollout under way replaces a server that stopped answering.
+    replacing: bool,
+    hangs: u64,
 }
 
 /// Runs the applications. Owned and driven by the master's supervision loop: `boot`
@@ -316,6 +359,11 @@ impl Manager {
                     retry: None,
                     delay: Duration::from_secs(1),
                     last_error: None,
+                    check: None,
+                    next_check: Instant::now(),
+                    unanswered: 0,
+                    replacing: false,
+                    hangs: 0,
                 }
             })
             .collect();
@@ -413,6 +461,7 @@ impl Manager {
                     .as_ref()
                     .map(|w| now.duration_since(w.since).as_secs()),
                 restarts: r.restarts,
+                hangs: r.hangs,
                 deploying: match &r.rollout {
                     Some(Rollout {
                         why: Why::Crash, ..
@@ -544,7 +593,11 @@ impl Running {
     /// build keeps serving. With none, try again after a growing delay.
     fn fail(&mut self, msg: String) {
         self.rollout = None;
-        if self.live.is_some() {
+        if self.live.is_some() && std::mem::take(&mut self.replacing) {
+            tracing::error!(app = %self.app.name, error = %msg,
+                "the replacement for a server that stopped answering did not come up — \
+                 the old one keeps the port, and is checked again");
+        } else if self.live.is_some() {
             tracing::error!(app = %self.app.name, error = %msg,
                 "deploy failed — the running version keeps serving. Fix the build and \
                  reload again.");
@@ -593,6 +646,10 @@ impl Running {
         self.live_dir = Some(dir);
         self.rollout = None;
         self.last_error = None;
+        self.replacing = false;
+        self.cancel_check();
+        self.unanswered = 0;
+        self.next_check = now + self.app.health.map_or(Duration::ZERO, |h| h.interval);
         // A crash restart is the same code: the queue and the scheduler carry on, on
         // their own restart timers. Any other start brings them up — or replaces them —
         // on the new build.
@@ -748,6 +805,8 @@ impl Running {
             }
         }
 
+        self.watch(now);
+
         if let Some((at, why)) = self.retry {
             if now >= at && self.rollout.is_none() && self.live.is_none() {
                 self.begin(why);
@@ -776,6 +835,78 @@ impl Running {
                 }
             }
         }
+    }
+
+    /// Ask the serving server's `/up` every `health_interval`; after `health_failures`
+    /// checks in a row with no answer, start the same build beside it. `swap` retires the
+    /// hung one once the new one answers; if it never does, the hung one keeps the port.
+    fn watch(&mut self, now: Instant) {
+        let Some(h) = self.app.health else { return };
+        let Some(web) = &self.live else {
+            self.cancel_check();
+            self.unanswered = 0;
+            return;
+        };
+        if self.rollout.is_some() {
+            // A new server is on its way already; it replaces this one either way.
+            self.cancel_check();
+            return;
+        }
+        let (pid, port) = (web.pid, web.port);
+        if let Some(c) = &self.check {
+            let answered = match c.result.load(Ordering::SeqCst) {
+                ANSWERED => true,
+                SILENT => false,
+                _ if now >= c.deadline || c.port != port => false,
+                _ => return,
+            };
+            let stale = c.port != port;
+            self.cancel_check();
+            if stale {
+                // Asked of a server that no longer serves.
+            } else if answered {
+                if self.unanswered > 0 {
+                    tracing::info!(app = %self.app.name, pid, port, "/up answers again");
+                }
+                self.unanswered = 0;
+            } else {
+                self.unanswered += 1;
+                tracing::warn!(app = %self.app.name, pid, port, unanswered = self.unanswered,
+                    of = h.failures, timeout_secs = h.timeout.as_secs(),
+                    "/up did not answer");
+                if self.unanswered >= h.failures {
+                    self.unanswered = 0;
+                    self.hangs += 1;
+                    let msg = format!(
+                        "server stopped answering /up ({} checks in a row); replaced",
+                        h.failures
+                    );
+                    tracing::error!(app = %self.app.name, pid, port,
+                        "application server is running but stopped answering /up; \
+                         starting the same build beside it");
+                    self.last_error = Some(msg);
+                    self.replacing = true;
+                    self.begin(Why::Crash);
+                    return;
+                }
+            }
+        }
+        if now >= self.next_check {
+            self.next_check = now + h.interval;
+            let result = Arc::new(AtomicU8::new(ASKING));
+            if spawn_check(port, self.app.probe_host.clone(), result.clone(), h.timeout) {
+                self.check = Some(Check {
+                    port,
+                    result,
+                    deadline: now + h.timeout,
+                });
+            }
+        }
+    }
+
+    fn cancel_check(&mut self) {
+        // The thread finishes on its own timeouts; nobody reads what it finds.
+        self.check = None;
     }
 
     fn shutdown(&mut self) {
@@ -902,7 +1033,12 @@ fn spawn_probe(port: u16, host: String, flag: Arc<AtomicU8>, deadline: Instant) 
         .name("askr-app-probe".into())
         .spawn(move || {
             while flag.load(Ordering::SeqCst) == PROBING && Instant::now() < deadline {
-                if let Some(status) = probe_once(port, &host) {
+                if let Some(status) = probe_once(
+                    port,
+                    &host,
+                    Duration::from_millis(500),
+                    Duration::from_secs(2),
+                ) {
                     if status < 500 {
                         if status != 200 {
                             tracing::info!(port, status, "/up answered {status}; taking it as up");
@@ -924,11 +1060,35 @@ fn spawn_probe(port: u16, host: String, flag: Arc<AtomicU8>, deadline: Instant) 
     }
 }
 
-fn probe_once(port: u16, host: &str) -> Option<u16> {
+/// One check of the serving server: any status line is an answer — a `500` included,
+/// since a server that says the database is down is not hung — and silence is not.
+fn spawn_check(port: u16, host: String, result: Arc<AtomicU8>, timeout: Duration) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name("askr-app-health".into())
+        .spawn(move || {
+            let answer = probe_once(port, &host, timeout, timeout);
+            let _ = result.compare_exchange(
+                ASKING,
+                if answer.is_some() { ANSWERED } else { SILENT },
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            // Not the application's fault: no check, rather than one that counts against it.
+            tracing::warn!(error = %e, "could not start the /up check");
+            false
+        }
+    }
+}
+
+fn probe_once(port: u16, host: &str, connect: Duration, read: Duration) -> Option<u16> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut s = TcpStream::connect_timeout(&addr, connect).ok()?;
+    s.set_read_timeout(Some(read)).ok()?;
+    s.set_write_timeout(Some(read)).ok()?;
     write!(
         s,
         "GET /up HTTP/1.1\r\nHost: {host}\r\nUser-Agent: askr\r\nConnection: close\r\n\r\n"

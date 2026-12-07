@@ -28,6 +28,13 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   the process needs under a hidden path: its application, its write paths and where its
   top-level links (`.env`, `storage`) lead. See
   [docs/SANDBOX.md](docs/SANDBOX.md#hide-what-the-application-has-no-business-reading).
+- **Hung applications are replaced.** Askr asks the serving server's `/up` every
+  `health_interval` (10 s). After `health_failures` (3) checks in a row with no answer
+  within `health_timeout` (5 s), it starts the same build beside it, swaps once that one
+  answers, and drains and kills the hung process — the way a crash is handled, without
+  the gap. Only silence counts: a `500` from `/up` is an answer. `apps[].hangs` counts it.
+  `health_interval = 0` turns it off. See
+  [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#let-askr-run-it).
 
 ### Security
 

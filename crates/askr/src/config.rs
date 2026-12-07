@@ -115,6 +115,15 @@ pub struct AppSpec {
     /// Seconds an old process gets to finish after SIGTERM (default 25).
     #[serde(default)]
     pub drain: Option<u64>,
+    /// Seconds between `/up` checks of the server that is serving (default 10; 0: none).
+    #[serde(default)]
+    pub health_interval: Option<u64>,
+    /// Seconds a check waits for `/up` to answer (default 5).
+    #[serde(default)]
+    pub health_timeout: Option<u64>,
+    /// Checks in a row without an answer before the server is replaced (default 3).
+    #[serde(default)]
+    pub health_failures: Option<u32>,
     /// Landlock (Linux): every process of the application may write only under these
     /// paths, relative to `dir` unless absolute. Reads stay open.
     #[serde(default)]
@@ -237,6 +246,7 @@ fn resolve_backend(
     let drain = spec.drain.unwrap_or(crate::managed::defaults::DRAIN);
     anyhow::ensure!(ready >= 1, "{place} app.ready_timeout must be at least 1");
     anyhow::ensure!(drain >= 1, "{place} app.drain must be at least 1");
+    let health = app_health(spec, place)?;
     let sandbox = app_sandbox(spec, place)?;
     let name = b.host.unwrap_or("server").to_string();
     let slot = apps.len();
@@ -266,9 +276,40 @@ fn resolve_backend(
         release,
         ready_timeout: std::time::Duration::from_secs(ready),
         drain: std::time::Duration::from_secs(drain),
+        health,
         sandbox,
     });
     Ok(Some(std::sync::Arc::new(up)))
+}
+
+/// `health_*`: how the serving server is watched for hanging. `None` with
+/// `health_interval = 0`, which leaves the other two keys nothing to do.
+fn app_health(spec: &AppSpec, place: &str) -> Result<Option<crate::managed::Health>> {
+    use crate::managed::defaults;
+    let interval = spec.health_interval.unwrap_or(defaults::HEALTH_INTERVAL);
+    let timeout = spec.health_timeout.unwrap_or(defaults::HEALTH_TIMEOUT);
+    let failures = spec.health_failures.unwrap_or(defaults::HEALTH_FAILURES);
+    if interval == 0 {
+        anyhow::ensure!(
+            spec.health_timeout.is_none() && spec.health_failures.is_none(),
+            "{place} app.health_interval = 0 turns the check off, so health_timeout and \
+             health_failures would do nothing — remove them"
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        timeout >= 1,
+        "{place} app.health_timeout must be at least 1"
+    );
+    anyhow::ensure!(
+        (1..=100).contains(&failures),
+        "{place} app.health_failures must be from 1 to 100"
+    );
+    Ok(Some(crate::managed::Health {
+        interval: std::time::Duration::from_secs(interval),
+        timeout: std::time::Duration::from_secs(timeout),
+        failures,
+    }))
 }
 
 /// `output_guard_*` without `output_guard` would do nothing, silently; a canary name the

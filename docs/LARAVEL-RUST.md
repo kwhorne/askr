@@ -66,6 +66,9 @@ queue   = 1
 | `env` | — | Environment for every process, as a table: `env = { RUST_LOG = "info" }`. It comes on top of Askr's own environment and the application's `.env`. `SERVER_HOST` and `SERVER_PORT` are Askr's to set. |
 | `ready_timeout` | `30` | Seconds a new build gets to answer `/up`. |
 | `drain` | `25` | Seconds an old process gets to finish after SIGTERM, before SIGKILL. The application's own `SERVER_SHUTDOWN_TIMEOUT` is 20. |
+| `health_interval` | `10` | Seconds between `/up` checks of the server that is serving. `0` turns them off. |
+| `health_timeout` | `5` | Seconds a check waits for an answer. |
+| `health_failures` | `3` | Checks in a row without an answer before the server is replaced. |
 | `sandbox_write` | `[]` | Linux: every process of the application may write only under these paths, relative to `dir`. Usually `["storage", "/tmp"]`. See [Sandbox](SANDBOX.md#applications-askr-runs). |
 | `sandbox_hide` | `[]` | Linux: paths it may not read, e.g. `["/home", "/root"]`, and other processes' `/proc` entries. Its build and `.env` stay readable. |
 | `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. |
@@ -116,6 +119,22 @@ without its `release` commands. A request that arrives meanwhile waits up to
 `upstream_retry`. A build that keeps dying is restarted after 1, 2, 4… up to 30 seconds, and
 `apps[].restarts` counts it. Queue workers and the scheduler are restarted the same way. A
 crashing application never stops Askr or its other sites.
+
+**When it hangs.** A server can still be running and no longer answer: a deadlock, a
+request that blocks the event loop, a process stopped by a debugger. Askr asks `/up` every
+`health_interval` seconds. If `health_failures` checks in a row get no answer within
+`health_timeout`, it starts the same build beside the hung one, as after a crash, and
+swaps to it once it answers. The hung process gets SIGTERM, and SIGKILL after `drain`.
+Until the swap the hung server keeps the port, so a replacement that can't start changes
+nothing; it is checked again and replaced at the next run of failures. `apps[].hangs`
+counts replacements, and the log says when `/up` went quiet and when it answered again.
+
+Only silence counts. Any answer is the server speaking, a `500` included. Laravel's `/up`
+answers 500 when, say, the database is down, and a new process would not fix that. With the
+defaults a hung server is replaced after about 30 seconds. Set `health_interval` and
+`health_failures` lower to replace it sooner, but not so low that a server busy under load
+is taken for a hung one. Queue workers and the scheduler have no `/up`, so Askr restarts
+them when they exit but can't tell when one hangs.
 
 **When Askr stops**, every process of the application gets SIGTERM and has `drain` seconds.
 On Linux the processes also get SIGTERM if Askr itself is killed.
@@ -294,5 +313,3 @@ channels yet (see [Features](FEATURES.md#limits)).
 - **HTTPS or Unix-socket upstreams.** The application serves neither.
 - **Reloading one application.** A reload deploys every application and rolls every PHP
   worker. There is no per-site reload yet.
-- **A hung application.** Askr restarts a process that exits. It does not yet notice one
-  that is still running but has stopped answering `/up`.
