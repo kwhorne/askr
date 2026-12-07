@@ -156,6 +156,8 @@ pub struct Config {
     /// Directories the sandbox may write to (enables the Landlock filesystem
     /// restriction; empty = seccomp only).
     pub sandbox_write: Vec<PathBuf>,
+    /// Paths the workers may not read (`sandbox_hide`; see `sandbox::readable_except`).
+    pub sandbox_hide: Vec<PathBuf>,
     /// `output_guard*`: withhold responses that carry a secret (see `crate::guard`).
     pub output_guard: crate::guard::Settings,
     /// Traffic shadowing: mirror sampled safe requests to this upstream URL for

@@ -123,6 +123,10 @@ pub struct AppSpec {
     /// `[443, 5432, 6379]`. Empty: not restricted.
     #[serde(default)]
     pub sandbox_connect: Vec<u16>,
+    /// Landlock (Linux): paths the application may not read, e.g. `["/home", "/root"]`;
+    /// other processes' `/proc` entries are hidden with them.
+    #[serde(default)]
+    pub sandbox_hide: Vec<PathBuf>,
     /// Do not start the application unless the kernel enforces all of the sandbox.
     #[serde(default)]
     pub sandbox_required: bool,
@@ -297,6 +301,23 @@ fn check_output_guard(s: &ServerSection) -> Result<()> {
     Ok(())
 }
 
+/// A hidden path is absolute, and not `/`: hiding everything is not a sandbox anyone
+/// can run in.
+fn check_hide(paths: &[PathBuf], what: &str) -> Result<()> {
+    for p in paths {
+        anyhow::ensure!(
+            p.is_absolute(),
+            "{what}: {} is not an absolute path",
+            p.display()
+        );
+        anyhow::ensure!(
+            p.parent().is_some(),
+            "{what}: hiding / would hide everything, the application included"
+        );
+    }
+    Ok(())
+}
+
 /// `app.sandbox_*`, checked. `None` when neither a write path nor a port is set.
 fn app_sandbox(spec: &AppSpec, place: &str) -> Result<Option<crate::sandbox::ChildSandbox>> {
     anyhow::ensure!(
@@ -307,17 +328,22 @@ fn app_sandbox(spec: &AppSpec, place: &str) -> Result<Option<crate::sandbox::Chi
         !spec.sandbox_connect.contains(&0),
         "{place} app.sandbox_connect has port 0"
     );
-    if spec.sandbox_write.is_empty() && spec.sandbox_connect.is_empty() {
+    check_hide(&spec.sandbox_hide, &format!("{place} app.sandbox_hide"))?;
+    if spec.sandbox_write.is_empty()
+        && spec.sandbox_connect.is_empty()
+        && spec.sandbox_hide.is_empty()
+    {
         anyhow::ensure!(
             !spec.sandbox_required,
-            "{place} app.sandbox_required needs app.sandbox_write or app.sandbox_connect — \
-             there is no sandbox to require"
+            "{place} app.sandbox_required needs app.sandbox_write, app.sandbox_hide or \
+             app.sandbox_connect — there is no sandbox to require"
         );
         return Ok(None);
     }
     Ok(Some(crate::sandbox::ChildSandbox {
         write: spec.sandbox_write.clone(),
         connect: spec.sandbox_connect.clone(),
+        hide: spec.sandbox_hide.clone(),
         required: spec.sandbox_required,
     }))
 }
@@ -536,6 +562,10 @@ pub struct ServerSection {
     /// Landlock-writable paths (enables the filesystem restriction).
     #[serde(default)]
     pub sandbox_write: Vec<PathBuf>,
+    /// Paths the workers may not read, e.g. `["/home", "/root"]`; other processes'
+    /// `/proc` entries are hidden with them. What the workers need stays readable.
+    #[serde(default)]
+    pub sandbox_hide: Vec<PathBuf>,
     /// Withhold a response that contains one of the application's secrets or the canary
     /// (see `crate::guard`).
     #[serde(default)]
@@ -883,6 +913,7 @@ impl Default for ServerSection {
             sandbox: false,
             sandbox_required: false,
             sandbox_write: Vec::new(),
+            sandbox_hide: Vec::new(),
             output_guard: false,
             output_guard_env: Vec::new(),
             output_guard_patterns: false,
@@ -1243,6 +1274,7 @@ impl FileConfig {
 
         let max_body_size = crate::parse_size(&self.server.max_body_size)?;
         check_output_guard(&self.server)?;
+        check_hide(&self.server.sandbox_hide, "server.sandbox_hide")?;
 
         if let Some(script) = &self.worker.script {
             anyhow::ensure!(
@@ -1497,9 +1529,11 @@ impl FileConfig {
                 traffic_log: self.server.traffic_log,
                 sandbox: self.server.sandbox
                     || self.server.sandbox_required
-                    || !self.server.sandbox_write.is_empty(),
+                    || !self.server.sandbox_write.is_empty()
+                    || !self.server.sandbox_hide.is_empty(),
                 sandbox_required: self.server.sandbox_required,
                 sandbox_write: self.server.sandbox_write,
+                sandbox_hide: self.server.sandbox_hide,
                 output_guard: crate::guard::Settings {
                     enabled: self.server.output_guard,
                     env: self.server.output_guard_env,

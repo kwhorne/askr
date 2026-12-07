@@ -67,6 +67,7 @@ queue   = 1
 | `ready_timeout` | `30` | Seconds a new build gets to answer `/up`. |
 | `drain` | `25` | Seconds an old process gets to finish after SIGTERM, before SIGKILL. The application's own `SERVER_SHUTDOWN_TIMEOUT` is 20. |
 | `sandbox_write` | `[]` | Linux: every process of the application may write only under these paths, relative to `dir`. Usually `["storage", "/tmp"]`. See [Sandbox](SANDBOX.md#applications-askr-runs). |
+| `sandbox_hide` | `[]` | Linux: paths it may not read, e.g. `["/home", "/root"]`, and other processes' `/proc` entries. Its build and `.env` stay readable. |
 | `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. |
 | `sandbox_required` | `false` | Don't start it unless the kernel enforces all of the sandbox. |
 
