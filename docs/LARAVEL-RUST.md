@@ -297,8 +297,9 @@ Checked end to end with `laravel-rust` 0.1.4 and `pusher-js` 8.6:
 - an event too large for Askr's broadcast ring fails in the application with `413`;
 - an unknown key gets Pusher's error `4001`.
 
-Limits: channel names up to 64 bytes, events up to 3 KB, and no member lists on presence
-channels yet (see [Features](FEATURES.md#limits)).
+Presence channels list their members and announce who joins and leaves (see
+[Features](FEATURES.md#presence-channels)). Limits: channel names up to 64 bytes, events up
+to 3 KB (see [Features](FEATURES.md#limits)).
 
 ## Differences from running the binary directly
 
@@ -311,8 +312,6 @@ channels yet (see [Features](FEATURES.md#limits)).
 
 ## Not yet
 
-- **Presence members.** Presence channels are authorized, but Askr does not yet track
-  who is in them.
 - **WebSocket passthrough.** `Upgrade` requests are not forwarded to the application.
 - **The response cache** applies to PHP only. Upstream responses are never stored.
 - **HTTPS or Unix-socket upstreams.** The application serves neither.

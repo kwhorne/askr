@@ -600,6 +600,7 @@ pub(crate) fn supervise(
     let mut last_mem_check = std::time::Instant::now();
     let mut last_queue_check = std::time::Instant::now();
     let mut last_stale_check = std::time::Instant::now();
+    let mut last_presence_sweep = std::time::Instant::now();
     // Warned-about queues, so a persistent backlog says its piece once a minute instead of
     // every pass. Cleared per queue as soon as it drains, so a recurrence is reported again.
     let mut warned_stale: std::collections::HashMap<String, std::time::Instant> =
@@ -961,6 +962,13 @@ pub(crate) fn supervise(
             // Forget queues that drained, so the next occurrence warns immediately rather
             // than waiting out a stale cooldown.
             warned_stale.retain(|k, _| seen.iter().any(|s| s == k));
+        }
+
+        // Presence members whose worker is gone — killed or crashed, so its connections
+        // never said goodbye — are removed, and announced as gone to everyone else.
+        if config.pusher && last_presence_sweep.elapsed() >= std::time::Duration::from_secs(2) {
+            last_presence_sweep = std::time::Instant::now();
+            crate::pusher::sweep_presence(&config.pusher_apps);
         }
 
         // Managed applications: start, swap, restart, drain.

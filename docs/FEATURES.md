@@ -492,14 +492,40 @@ A trigger that carries a `socket_id` — Laravel's `broadcast(...)->toOthers()`,
 Rust's `.to_others()` — is not delivered back to that socket, in whichever worker it is
 connected to.
 
+### Presence channels
+
+A `presence-` subscription carries the member Laravel's `/broadcasting/auth` signed: its
+`user_id` and `user_info`, as the channel's authorization callback returned them. Askr
+keeps track of who is in each channel, across every worker:
+
+- `subscription_succeeded` lists everyone there, the subscriber included. Echo's
+  `here(users)` gets that list.
+- The others get `member_added` (Echo's `joining`) when a user's first connection joins,
+  and `member_removed` (`leaving`) when their last one leaves: unsubscribes, closes the
+  tab or loses the connection. A user with three tabs open is one member.
+- A worker that is killed or crashes can't say goodbye for its connections. The master
+  removes their members within a few seconds and announces them as gone.
+- Each `[[pusher.app]]` has its own members, as it has its own channels.
+- A reload closes the WebSockets on the workers it rolls, and Echo reconnects at once.
+  Their users are announced as leaving and then joining again, as when Reverb restarts.
+
+`user_id` is sent as a string, as Pusher does: `1` arrives as `"1"`. Pusher's limits
+apply: `user_id` up to 128 bytes, `user_info` up to 1 KB, and 100 members per channel.
+A subscription over any of them gets a `subscription_error`, and so does one without a
+`user_id`. One instance holds up to 4,096 presence subscriptions in all. The members are
+those connected to this Askr: with the SQL broadcast backend spanning several machines,
+each lists only its own. The HTTP API's channel queries (`GET /apps/{id}/channels/…`)
+are not served.
+
+Verified with `pusher-js` 8.6: the member list, `me`, `member_added`, and
+`member_removed` when the other client disconnects.
+
 ### Limits
 
 The shared-memory broadcast ring holds channel names up to 64 bytes and events (name and
 data, as JSON) up to 3 KB. A trigger over either is refused with `413`, so the
 application's broadcast fails visibly. Earlier releases answered `200` and dropped the
-event. Presence channels are verified like private ones, but Askr does not track
-members yet: `subscription_succeeded` reports none, and there are no `member_added` or
-`member_removed` events.
+event. Presence channel names are held to the same 64 bytes.
 
 ## 4. `askr_defer()` — work after the response is sent
 

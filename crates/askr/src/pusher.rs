@@ -12,8 +12,8 @@
 //! Scope: public channels work fully. `private-`/`presence-` subscriptions must carry
 //! the HMAC signature Laravel's `/broadcasting/auth` produces whenever a secret is
 //! configured (`[pusher] secret` or a `[[pusher.app]]`); without one they are accepted,
-//! for development. Presence channels are authorised but their member lists are not
-//! tracked yet.
+//! for development. Presence channels list their members and announce who joins and
+//! leaves, across every worker (see `presence.rs`).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -273,6 +273,8 @@ struct Item {
     app: Option<String>,
     /// The socket that caused it, which must not get it back (`toOthers()`).
     except: Option<String>,
+    /// For a member event, the presence table's version of the change it reports.
+    version: Option<u64>,
 }
 
 /// A per-worker registry of live WebSocket connections. The broadcast-ring tailer
@@ -309,12 +311,20 @@ impl PusherHub {
 
     /// Deliver an event to the connections that asked for it.
     pub fn deliver(&self, channel: &str, payload: &[u8]) {
-        let (frame, app, except) = build_event_frame(channel, payload);
+        let (
+            frame,
+            Origin {
+                app,
+                except,
+                version,
+            },
+        ) = build_event_frame(channel, payload);
         let item = Item {
             channel: channel.to_string(),
             frame,
             app,
             except,
+            version,
         };
         self.conns.lock().unwrap().retain(|c| {
             let wanted = c.app == item.app
@@ -352,9 +362,91 @@ impl PusherHub {
 
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn socket_id() -> String {
-    let n = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{}.{}", std::process::id(), n)
+/// A new connection: as the presence table knows it, and its Pusher `socket_id`.
+fn socket_id() -> (crate::presence::Sock, String) {
+    let sock = crate::presence::Sock {
+        pid: std::process::id() as i32,
+        seq: SOCKET_SEQ.fetch_add(1, Ordering::Relaxed),
+    };
+    (sock, format!("{}.{}", sock.pid, sock.seq))
+}
+
+/// Tell a presence channel's other subscribers, in every worker, that a member came or
+/// went: an internal event on the broadcast ring, marked with its app and the socket to
+/// leave out, like a trigger's.
+fn announce(
+    app: Option<&str>,
+    channel: &str,
+    event: &str,
+    data: &str,
+    except: Option<&str>,
+    version: u64,
+) {
+    let inner = serde_json::json!({
+        "event": event,
+        "data": data,
+        ORIGIN: {"app": app, "except": except, "v": version},
+    })
+    .to_string();
+    if !crate::broadcast::publish(channel.as_bytes(), inner.as_bytes()) {
+        tracing::warn!(
+            channel,
+            event,
+            "presence: could not announce on the broadcast ring"
+        );
+    }
+}
+
+/// `member_removed` for each user who left a channel for good.
+fn announce_departed(
+    (departed, version): &(Vec<crate::presence::Departed>, u64),
+    app_of: impl Fn(u64) -> Option<String>,
+) {
+    for (tag, channel, id) in departed {
+        let data = serde_json::json!({ "user_id": id }).to_string();
+        let app = app_of(*tag);
+        announce(
+            app.as_deref(),
+            channel,
+            "pusher_internal:member_removed",
+            &data,
+            None,
+            *version,
+        );
+    }
+}
+
+/// Remove the presence entries of workers that are gone, and announce their members'
+/// departure. The master calls it now and then.
+pub fn sweep_presence(apps: &[PusherApp]) {
+    let departed = crate::presence::sweep();
+    if departed.0.is_empty() {
+        return;
+    }
+    tracing::info!(
+        members = departed.0.len(),
+        "presence: removed the members of a worker that exited"
+    );
+    announce_departed(&departed, |tag| {
+        apps.iter()
+            .find(|a| crate::presence::app_tag(Some(&a.id)) == tag)
+            .map(|a| a.id.clone())
+    });
+}
+
+/// Ends a connection's presence: every channel it was in, announced to the rest. Runs
+/// however the connection's task ends.
+struct Departure {
+    app: Option<String>,
+    sock: crate::presence::Sock,
+}
+
+impl Drop for Departure {
+    fn drop(&mut self) {
+        let departed = crate::presence::leave_all(self.sock);
+        let app = self.app.clone();
+        announce_departed(&departed, |_| app.clone());
+    }
 }
 
 /// Build the client frame for a delivered event. If the ring payload is a JSON
@@ -362,9 +454,9 @@ fn socket_id() -> String {
 /// the channel injected; otherwise wrap the raw payload as a `message` event
 /// (so `askr_broadcast()` also reaches Pusher clients).
 ///
-/// Also returns the app the event belongs to and the socket to leave out, which a
-/// trigger records next to the event (under [`ORIGIN`]) and which never reach a client.
-fn build_event_frame(channel: &str, payload: &[u8]) -> (Bytes, Option<String>, Option<String>) {
+/// Also returns what a trigger or a member event records next to the event (under
+/// [`ORIGIN`]), which never reaches a client.
+fn build_event_frame(channel: &str, payload: &[u8]) -> (Bytes, Origin) {
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
         if let Some(event) = v.get("event").and_then(|e| e.as_str()) {
             let data = v.get("data").cloned().unwrap_or(serde_json::Value::Null);
@@ -376,7 +468,15 @@ fn build_event_frame(channel: &str, payload: &[u8]) -> (Bytes, Option<String>, O
                     .and_then(|x| x.as_str())
                     .map(String::from)
             };
-            return (Bytes::from(out.to_string()), field("app"), field("except"));
+            let version = origin.and_then(|o| o.get("v")).and_then(|v| v.as_u64());
+            return (
+                Bytes::from(out.to_string()),
+                Origin {
+                    app: field("app"),
+                    except: field("except"),
+                    version,
+                },
+            );
         }
     }
     let out = serde_json::json!({
@@ -384,7 +484,18 @@ fn build_event_frame(channel: &str, payload: &[u8]) -> (Bytes, Option<String>, O
         "channel": channel,
         "data": String::from_utf8_lossy(payload),
     });
-    (Bytes::from(out.to_string()), None, None)
+    (Bytes::from(out.to_string()), Origin::default())
+}
+
+/// The bookkeeping recorded next to an event on the ring.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Origin {
+    /// The app it was published for (`None`: no apps configured, or `askr_broadcast()`).
+    app: Option<String>,
+    /// The socket that caused it, which must not get it back.
+    except: Option<String>,
+    /// A member event's presence-table version.
+    version: Option<u64>,
 }
 
 /// What the SSE endpoint (`/askr/events`) may send for a broadcast-ring payload.
@@ -445,7 +556,12 @@ pub async fn serve(
     let mut ws = FragmentCollector::new(ws);
     let subs: Subs = Default::default();
     let mut rx = hub.register(app.clone(), subs.clone());
-    let sid = socket_id();
+    let (sock, sid) = socket_id();
+    let seen = std::cell::RefCell::new(std::collections::HashMap::new());
+    let _departure = Departure {
+        app: app.clone(),
+        sock,
+    };
 
     let est = format!(
         r#"{{"event":"pusher:connection_established","data":"{{\"socket_id\":\"{sid}\",\"activity_timeout\":120}}"}}"#,
@@ -474,6 +590,12 @@ pub async fn serve(
                     subs.lock().map(|s| s.contains(i.channel.as_str())).unwrap_or(false)
                 });
                 match item {
+                    // A member event its snapshot already holds: the member was listed
+                    // there, and announcing them again would say they just arrived.
+                    Some(item)
+                        if item.version.is_some_and(|v| {
+                            seen.borrow().get(&item.channel).is_some_and(|s| v <= *s)
+                        }) => {}
                     Some(item)
                         if subscribed
                             && item.app == app
@@ -494,7 +616,8 @@ pub async fn serve(
                     OpCode::Text | OpCode::Binary => {
                         let reply = {
                             let mut subs = subs.lock().unwrap_or_else(|e| e.into_inner());
-                            handle_client_message(&frame.payload, &mut subs, &sid, secret.as_deref())
+                            let me = Me { sock, id: &sid, app: app.as_deref(), seen: &seen };
+                            handle_client_message(&frame.payload, &mut subs, &me, secret.as_deref())
                         };
                         if let Some(reply) = reply {
                             if ws.write_frame(Frame::text(Payload::Owned(reply.into_bytes()))).await.is_err() {
@@ -516,14 +639,26 @@ async fn draining(drain: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// The connection a client message came in on.
+struct Me<'a> {
+    sock: crate::presence::Sock,
+    /// Its Pusher `socket_id`.
+    id: &'a str,
+    /// Its `[[pusher.app]]`, if apps are configured.
+    app: Option<&'a str>,
+    /// Per presence channel, the table version its snapshot was taken at.
+    seen: &'a std::cell::RefCell<std::collections::HashMap<String, u64>>,
+}
+
 /// Parse a client message and update subscriptions. Returns an optional reply.
 /// `secret` (when set) enforces auth on `private-`/`presence-` channels.
 fn handle_client_message(
     payload: &[u8],
     subs: &mut HashSet<String>,
-    socket_id: &str,
+    me: &Me<'_>,
     secret: Option<&str>,
 ) -> Option<String> {
+    let socket_id = me.id;
     let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
     match v.get("event").and_then(|e| e.as_str())? {
         "pusher:ping" => Some(r#"{"event":"pusher:pong","data":"{}"}"#.to_string()),
@@ -560,16 +695,26 @@ fn handle_client_message(
                 // No secret configured → accept (dev; documented).
             }
 
-            subs.insert(channel.clone());
-            // presence channels expect a member payload; empty is accepted.
-            let payload = if channel.starts_with("presence-") {
-                r#"{\"presence\":{\"count\":0,\"ids\":[],\"hash\":{}}}"#
+            let data = if channel.starts_with("presence-") {
+                let member = data
+                    .and_then(|d| d.get("channel_data"))
+                    .and_then(|c| c.as_str());
+                match presence_join(&channel, member, subs, me) {
+                    Ok(presence) => presence,
+                    Err(e) => return Some(subscription_error(&channel, &e)),
+                }
             } else {
-                "{}"
+                subs.insert(channel.clone());
+                "{}".to_string()
             };
-            Some(format!(
-                r#"{{"event":"pusher_internal:subscription_succeeded","channel":"{channel}","data":"{payload}"}}"#
-            ))
+            Some(
+                serde_json::json!({
+                    "event": "pusher_internal:subscription_succeeded",
+                    "channel": channel,
+                    "data": data,
+                })
+                .to_string(),
+            )
         }
         "pusher:unsubscribe" => {
             if let Some(channel) = v
@@ -577,11 +722,72 @@ fn handle_client_message(
                 .and_then(|d| d.get("channel"))
                 .and_then(|c| c.as_str())
             {
-                subs.remove(channel);
+                if subs.remove(channel) && channel.starts_with("presence-") {
+                    let tag = crate::presence::app_tag(me.app);
+                    if let Some((id, version)) = crate::presence::leave(tag, channel, me.sock) {
+                        let data = serde_json::json!({ "user_id": id }).to_string();
+                        announce(
+                            me.app,
+                            channel,
+                            "pusher_internal:member_removed",
+                            &data,
+                            None,
+                            version,
+                        );
+                    }
+                    me.seen.borrow_mut().remove(channel);
+                }
             }
             None
         }
         _ => None,
+    }
+}
+
+/// Join a presence channel as the member its `channel_data` names. Returns the
+/// `subscription_succeeded` data — everyone there, this user included — and tells the
+/// others when this is the user's first connection to it.
+fn presence_join(
+    channel: &str,
+    channel_data: Option<&str>,
+    subs: &mut HashSet<String>,
+    me: &Me<'_>,
+) -> Result<String, String> {
+    let member = crate::presence::member_from(channel_data)?;
+    if channel.len() > crate::broadcast::CHAN_MAX {
+        return Err(format!(
+            "presence channel names are limited to {} bytes",
+            crate::broadcast::CHAN_MAX
+        ));
+    }
+    // Subscribed before the snapshot: a member who joins in between is then announced
+    // to this socket too, rather than missed. Announced twice at worst, which pusher-js
+    // takes in its stride.
+    let fresh = subs.insert(channel.to_string());
+    let tag = crate::presence::app_tag(me.app);
+    match crate::presence::join(tag, channel, me.sock, &member) {
+        Ok(joined) => {
+            if joined.first {
+                announce(
+                    me.app,
+                    channel,
+                    "pusher_internal:member_added",
+                    &member.added_data(),
+                    Some(me.id),
+                    joined.version,
+                );
+            }
+            me.seen
+                .borrow_mut()
+                .insert(channel.to_string(), joined.version);
+            Ok(joined.presence)
+        }
+        Err(e) => {
+            if fresh {
+                subs.remove(channel);
+            }
+            Err(e.to_string())
+        }
     }
 }
 
@@ -669,6 +875,15 @@ pub fn is_ws_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    fn me(id: &str) -> Me<'_> {
+        Me {
+            sock: crate::presence::Sock { pid: 1, seq: 1 },
+            id,
+            app: None,
+            seen: Box::leak(Box::default()),
+        }
+    }
 
     /// A published HMAC-SHA256 vector. The round-trip test below signs and verifies
     /// with the same code, so it would still pass if a dependency bump changed what
@@ -797,7 +1012,7 @@ mod tests {
         let secret = Some("s3cr3t");
         // No auth token → rejected, not subscribed.
         let msg = br#"{"event":"pusher:subscribe","data":{"channel":"private-x"}}"#;
-        let reply = handle_client_message(msg, &mut subs, sid, secret).unwrap();
+        let reply = handle_client_message(msg, &mut subs, &me(sid), secret).unwrap();
         assert!(reply.contains("subscription_error"));
         assert!(!subs.contains("private-x"));
         // Correct auth → subscribed.
@@ -805,7 +1020,7 @@ mod tests {
         let msg = format!(
             r#"{{"event":"pusher:subscribe","data":{{"channel":"private-x","auth":"{good}"}}}}"#
         );
-        let reply = handle_client_message(msg.as_bytes(), &mut subs, sid, secret).unwrap();
+        let reply = handle_client_message(msg.as_bytes(), &mut subs, &me(sid), secret).unwrap();
         assert!(reply.contains("subscription_succeeded"));
         assert!(subs.contains("private-x"));
     }
@@ -817,19 +1032,19 @@ mod tests {
         let mut subs = HashSet::new();
         for i in 0..MAX_SUBSCRIPTIONS {
             let msg = format!(r#"{{"event":"pusher:subscribe","data":{{"channel":"c{i}"}}}}"#);
-            let reply = handle_client_message(msg.as_bytes(), &mut subs, "1.1", None).unwrap();
+            let reply = handle_client_message(msg.as_bytes(), &mut subs, &me("1.1"), None).unwrap();
             assert!(reply.contains("subscription_succeeded"), "#{i}: {reply}");
         }
         assert_eq!(subs.len(), MAX_SUBSCRIPTIONS);
 
         let one_more = br#"{"event":"pusher:subscribe","data":{"channel":"overflow"}}"#;
-        let reply = handle_client_message(one_more, &mut subs, "1.1", None).unwrap();
+        let reply = handle_client_message(one_more, &mut subs, &me("1.1"), None).unwrap();
         assert!(reply.contains("too many subscriptions"), "{reply}");
         assert!(!subs.contains("overflow"));
 
         // Re-subscribing to a channel already held is not a new subscription.
         let again = br#"{"event":"pusher:subscribe","data":{"channel":"c0"}}"#;
-        let reply = handle_client_message(again, &mut subs, "1.1", None).unwrap();
+        let reply = handle_client_message(again, &mut subs, &me("1.1"), None).unwrap();
         assert!(reply.contains("subscription_succeeded"), "{reply}");
 
         let long = format!(
@@ -837,7 +1052,7 @@ mod tests {
             "x".repeat(MAX_CHANNEL_NAME + 1)
         );
         let mut fresh = HashSet::new();
-        let reply = handle_client_message(long.as_bytes(), &mut fresh, "1.1", None).unwrap();
+        let reply = handle_client_message(long.as_bytes(), &mut fresh, &me("1.1"), None).unwrap();
         assert!(reply.contains("channel name too long"), "{reply}");
         assert!(fresh.is_empty());
     }
@@ -856,7 +1071,7 @@ mod tests {
     fn public_channel_needs_no_auth() {
         let mut subs = HashSet::new();
         let msg = br#"{"event":"pusher:subscribe","data":{"channel":"orders"}}"#;
-        let reply = handle_client_message(msg, &mut subs, "1.1", Some("s")).unwrap();
+        let reply = handle_client_message(msg, &mut subs, &me("1.1"), Some("s")).unwrap();
         assert!(reply.contains("subscription_succeeded"));
         assert!(subs.contains("orders"));
     }
@@ -930,21 +1145,27 @@ mod tests {
         let payload = serde_json::json!({
             "event": "ping",
             "data": "{\"n\":1}",
-            ORIGIN: {"app": "shop", "except": "1.2"},
+            ORIGIN: {"app": "shop", "except": "1.2", "v": 7},
         })
         .to_string();
-        let (frame, app, except) = build_event_frame("demo", payload.as_bytes());
+        let (frame, origin) = build_event_frame("demo", payload.as_bytes());
         let frame: serde_json::Value = serde_json::from_slice(&frame).unwrap();
         assert_eq!(
             frame,
             serde_json::json!({"event": "ping", "channel": "demo", "data": "{\"n\":1}"})
         );
-        assert_eq!(app.as_deref(), Some("shop"));
-        assert_eq!(except.as_deref(), Some("1.2"));
+        assert_eq!(
+            origin,
+            Origin {
+                app: Some("shop".into()),
+                except: Some("1.2".into()),
+                version: Some(7),
+            }
+        );
 
         // An askr_broadcast() payload belongs to no app.
-        let (_, app, except) = build_event_frame("demo", br#"{"event":"x","data":1}"#);
-        assert_eq!((app, except), (None, None));
+        let (_, origin) = build_event_frame("demo", br#"{"event":"x","data":1}"#);
+        assert_eq!(origin, Origin::default());
     }
 
     /// SSE knows no apps: it gets `askr_broadcast()` payloads as they are, and a

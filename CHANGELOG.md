@@ -41,6 +41,15 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   query key is a `400`, never a reload of everything. See
   [docs/ADMIN.md](docs/ADMIN.md#post-apireload).
 
+- **Presence channel members.** A `presence-` subscription now gets everyone in the
+  channel in its `subscription_succeeded` (Echo's `here`), and the others get
+  `member_added` / `member_removed` (`joining` / `leaving`) when a user's first
+  connection joins or their last one leaves — across every worker, per
+  `[[pusher.app]]`. A user with several tabs is one member. The members of a worker
+  that is killed are removed by the master and announced as gone. Pusher's limits:
+  `user_id` 128 bytes, `user_info` 1 KB, 100 members per channel. Members are per
+  instance. See [docs/FEATURES.md](docs/FEATURES.md#presence-channels).
+
 ### Security
 
 - Dependencies updated past four RustSec advisories: `serde_json` 1.0.157
