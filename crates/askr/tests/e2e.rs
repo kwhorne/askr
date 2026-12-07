@@ -4496,11 +4496,30 @@ if cmd in ("queue:work", "schedule:work"):
         time.sleep(1)
 time.sleep(0.5)
 up = 500 if os.path.exists(os.path.join(base, "never-up")) else 200
+def try_write(rel):
+    try:
+        with open(os.path.join(base, rel), "w") as f:
+            f.write("x")
+        return b"wrote"
+    except OSError as e:
+        return f"denied {e.errno}".encode()
+def try_connect(port):
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", port), 2).close()
+        return b"connected"
+    except OSError as e:
+        return f"refused {e.errno}".encode()
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def do_GET(self):
-        status, body = (up, b"up") if self.path == "/up" else (
-            200, f"version={version} pid={pid} base={base}".encode())
+        if self.path.startswith("/try-write/"):
+            status, body = 200, try_write(self.path[len("/try-write/"):])
+        elif self.path.startswith("/try-connect/"):
+            status, body = 200, try_connect(int(self.path[len("/try-connect/"):]))
+        else:
+            status, body = (up, b"up") if self.path == "/up" else (
+                200, f"version={version} pid={pid} base={base}".encode())
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -4773,6 +4792,14 @@ fn app_config_mistakes_are_refused_at_startup() {
             "[server.app]\ncommand = \"bin/app\"\nrelease = [\" \"]",
             "empty command",
         ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nsandbox_required = true",
+            "no sandbox to require",
+        ),
+        (
+            "[server.app]\ncommand = \"bin/app\"\nsandbox_connect = [0]",
+            "port 0",
+        ),
     ] {
         use std::os::unix::fs::PermissionsExt;
         let dir = unique_dir("app-bad");
@@ -4831,4 +4858,231 @@ fn a_reload_tells_open_websockets_to_go_away() {
         "no close frame during the reload; got {seen:?}\n{}",
         s.log_contents()
     );
+}
+
+/// The output guard withholds a response that carries one of the application's secrets
+/// (from its `.env`) or the canary Askr planted — buffered ones become a 500 before a byte
+/// leaves, a streamed one is cut off at the chunk that holds it — and lets a value that is
+/// public by design (Stripe's publishable key) through.
+#[test]
+fn the_output_guard_withholds_a_response_that_carries_a_secret() {
+    const KEY: &str = "base64:Q2hlY2tUaGlzS2V5/IsNotReal+0123456789ab=";
+    const PW: &str = "guard-test-database-password";
+    const PUBLIC: &str = "pk_live_shown_on_every_checkout_page";
+    // Worker mode: that is where a mid-request flush() turns into a streamed response.
+    let worker = r#"<?php
+$key = '{KEY}'; $pw = '{PW}';
+while (askr_handle_request(function (array $r) use ($key, $pw): int {
+    parse_str($r['query'] ?? '', $q);
+    switch ($q['case'] ?? '') {
+        case 'json':
+            header('Content-Type: application/json');
+            echo json_encode(['app' => ['key' => $key]]);
+            return 200;
+        case 'canary': echo 'env: ', getenv('ASKR_CANARY'); return 200;
+        case 'header': header('X-Debug: ' . $pw); echo 'ok'; return 200;
+        case 'stream':
+            echo str_repeat('a', 4000); flush();
+            usleep(100000);
+            echo 'then ', $pw;
+            return 200;
+        default: echo 'ordinary page {PUBLIC}'; return 200;
+    }
+})) {}
+"#
+    .replace("{KEY}", KEY)
+    .replace("{PW}", PW)
+    .replace("{PUBLIC}", PUBLIC);
+    let env = format!("APP_KEY={KEY}\nDB_PASSWORD=\"{PW}\"\nSTRIPE_KEY={PUBLIC}\n");
+    let s = Server::start(
+        "output-guard",
+        &[
+            ("index.php", "<?php\n"),
+            ("worker.php", &worker),
+            ("../.env", &env),
+        ],
+        r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+output_guard = true
+[worker]
+script = "{ROOT}/worker.php"
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#,
+    );
+    s.wait_admin();
+
+    let ok = get(s.port, "/");
+    assert_eq!(ok.status, 200);
+    assert!(
+        ok.body.contains(PUBLIC),
+        "a public key is not a secret: {}",
+        ok.body
+    );
+
+    for case in ["json", "canary", "header"] {
+        let r = get(s.port, &format!("/?case={case}"));
+        assert_eq!(r.status, 500, "{case}: {}", r.body);
+        assert!(
+            !r.body.contains("IsNotReal") && !r.body.contains(PW),
+            "{case}: {}",
+            r.body
+        );
+        assert!(r.header("x-debug").is_none(), "{case}");
+    }
+
+    let r = get(s.port, "/?case=stream");
+    assert!(
+        r.body.contains("aaaa"),
+        "the part before the secret was sent: {}",
+        r.body
+    );
+    assert!(
+        !r.body.contains(PW),
+        "the chunk with the secret was not: {}",
+        r.body
+    );
+    assert!(
+        !r.body.ends_with("0\r\n\r\n"),
+        "the transfer was failed, not completed"
+    );
+
+    let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    let g = &status["output_guard"];
+    assert_eq!(
+        g["secrets"], 2,
+        "APP_KEY and DB_PASSWORD, not STRIPE_KEY: {g}"
+    );
+    assert_eq!(g["withheld"], 4, "{g}");
+    assert_eq!(g["canary"], 1, "{g}");
+
+    let log = s.log_contents();
+    assert!(
+        log.contains("APP_KEY") && log.contains("the CANARY"),
+        "{log}"
+    );
+    assert!(
+        !log.contains(PW) && !log.contains("IsNotReal"),
+        "names, never values: {log}"
+    );
+}
+
+/// The output guard reads an upstream's responses too. One of known, modest length is
+/// read whole, so a secret in it is a 500 rather than a 200 cut off midway. A canary the
+/// operator set is left as it is and still guarded.
+#[test]
+fn the_output_guard_reads_what_an_upstream_answers() {
+    const PW: &str = "upstream-guard-db-password";
+    const CANARY: &str = "operator-chosen-canary-value";
+    let up = EchoUpstream::start(free_port());
+    let s = Server::start_in_with_env(
+        unique_dir("guard-upstream"),
+        &[("../.env", &format!("DB_PASSWORD={PW}\n"))],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+upstream = "127.0.0.1:{UP}"
+output_guard = true
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{UP}", &up.port.to_string()),
+        &[("ASKR_CANARY", CANARY)],
+    );
+    s.wait_admin();
+
+    let ok = request_with_body(s.port, "POST", "/echo", &[], "hello");
+    assert_eq!(ok.status, 200);
+    assert!(ok.body.contains("BODY:hello"), "{}", ok.body);
+
+    let leak = request_with_body(s.port, "POST", "/echo", &[], &format!("pw={PW}"));
+    assert_eq!(leak.status, 500, "{}", leak.body);
+    assert!(!leak.body.contains(PW));
+
+    let canary = request(s.port, "GET", "/echo", &[("X-Probe", CANARY)]);
+    assert_eq!(canary.status, 500, "{}", canary.body);
+
+    let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    let g = &status["output_guard"];
+    assert_eq!(
+        (g["withheld"].as_u64(), g["canary"].as_u64()),
+        (Some(2), Some(1)),
+        "{g}"
+    );
+    up.stop();
+}
+
+/// An application Askr runs under `sandbox_write` and `sandbox_connect` writes only where
+/// it was allowed to and connects only to the ports it was allowed to — from its first
+/// instruction, since the ruleset is entered before exec. Linux with Landlock only.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_app_askr_runs_writes_and_connects_only_where_its_sandbox_allows() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("app-sandbox");
+    let app = dir.join("app");
+    let rel = fake_release(&app, "1", &[]);
+    std::fs::create_dir_all(rel.join("storage")).unwrap();
+    point_current(&app, "1");
+    // Something to connect to that the sandbox allows, and one it does not.
+    let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (allowed_port, denied_port) = (
+        allowed.local_addr().unwrap().port(),
+        denied.local_addr().unwrap().port(),
+    );
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+sandbox_write = ["storage"]
+sandbox_connect = [{ALLOWED}]
+env = { FAKE_LOG = "{ROOT}/current/storage/fake.log" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{ALLOWED}", &allowed_port.to_string()),
+    );
+    s.wait_admin();
+    let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    let sandbox = &status["apps"][0]["sandbox"];
+    if sandbox["level"] == "none" {
+        eprintln!("skipped: this kernel has no Landlock ({sandbox})");
+        return;
+    }
+
+    assert_eq!(get(s.port, "/try-write/storage/ok").body, "wrote");
+    let r = get(s.port, "/try-write/public/shell.php");
+    assert_eq!(r.body, "denied 13", "EACCES outside sandbox_write");
+    assert!(!rel.join("public/shell.php").exists());
+
+    // Connections are restricted from Landlock ABI 4 on; an older kernel says so here.
+    if sandbox["missing"].is_null() {
+        assert_eq!(
+            get(s.port, &format!("/try-connect/{allowed_port}")).body,
+            "connected"
+        );
+        let r = get(s.port, &format!("/try-connect/{denied_port}"));
+        assert_eq!(
+            r.body, "refused 13",
+            "EACCES to a port not in sandbox_connect"
+        );
+    }
+    drop((allowed, denied));
 }

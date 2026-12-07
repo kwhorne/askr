@@ -98,9 +98,54 @@ In a Linux container: with `--sandbox --sandbox-write /tmp`, a request that call
 `shell_exec("id")` returns **EXEC-BLOCKED**, a write to `/tmp` **succeeds**, a
 write into the docroot is **DENIED**, and normal pages serve unchanged.
 
+## Applications Askr runs
+
+An application Askr starts itself — a Laravel Rust binary under `[server.app]` or
+`[site.app]` — gets its own Landlock sandbox, set per application:
+
+```toml
+[server.app]
+command          = "app"
+sandbox_write    = ["storage", "/tmp"]    # relative to the build's directory
+sandbox_connect  = [443, 5432, 6379]      # TCP ports it may connect to (Linux 6.7+)
+sandbox_required = true                   # don't start it unless all of that is enforced
+```
+
+- **Files.** Every process of the application — the server, `queue:work`,
+  `schedule:work`, the `release` commands — may read everywhere but write only under
+  `sandbox_write` (and `/dev/null`). A relative path is taken from the build's directory,
+  so a release's `storage` symlink is followed to the shared directory it points at. An
+  application that uses SQLite needs its database directory in the list, since SQLite
+  writes its journal beside the file.
+- **Connections.** With `sandbox_connect`, it may open TCP connections only to those
+  ports: typically 443 for the APIs it calls and the ports of its database and Redis.
+  This is by port, not by address — Landlock has no address rules — so it narrows what a
+  compromised application can reach without stopping SSRF to an allowed port. UDP (DNS)
+  and Unix sockets are not affected.
+- **What it covers.** The ruleset is entered between fork and exec, so the application
+  runs restricted from its first instruction, and Landlock is inherited: the
+  `schedule:run` that `schedule:work` starts each minute is covered too. There is no
+  seccomp filter here, unlike the web workers — the application starts processes of its
+  own by design.
+
+Without `sandbox_required`, a kernel that can't enforce all of it logs a warning and runs
+the application with what it can enforce. With it, the application is not started, and
+`apps[].last_error` says why. `GET /api/status` reports what each application got:
+
+```json
+"apps": [{"name": "app.example.com", "state": "serving", …,
+          "sandbox": {"level": "full", "kernel_abi": 6}}]
+```
+
+`level` is `full`, `partial` (an older Landlock: enforced, with fewer rights, or without
+the network part — `missing` says which), or `none`.
+
 ## Notes
 
 - Sidecars (queue/scheduler) are **not** sandboxed — queue jobs may legitimately
-  shell out; only the internet-facing web workers are hardened.
+  shell out; only the internet-facing web workers are hardened. Applications Askr runs
+  have their own sandbox, above.
+- The [output guard](OUTPUT-GUARD.md) is the other half: it keeps the application's
+  secrets out of its responses.
 - Combine with the non-root systemd unit + capabilities in [UBUNTU.md](UBUNTU.md)
   for defence in depth.

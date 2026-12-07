@@ -69,6 +69,8 @@ pub struct App {
     pub drain: Duration,
     /// `Host` for the `/up` probe, so the application's trusted-host check is satisfied.
     pub probe_host: String,
+    /// `sandbox_write` / `sandbox_connect`: Landlock for every process of it.
+    pub sandbox: Option<crate::sandbox::ChildSandbox>,
 }
 
 // --- the port table, shared with the web workers --------------------------------------
@@ -179,6 +181,10 @@ pub struct Status {
     pub scheduler: bool,
     /// Why the last start or deploy failed. Cleared by the next one that serves.
     pub last_error: Option<String>,
+    /// What of `sandbox_write` / `sandbox_connect` this kernel enforces. Absent when
+    /// neither is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::sandbox::ChildEnforcement>,
 }
 
 static STATUS: Mutex<Vec<Status>> = Mutex::new(Vec::new());
@@ -271,6 +277,7 @@ struct Running {
     retry: Option<(Instant, Why)>,
     delay: Duration,
     last_error: Option<String>,
+    sandbox: Option<crate::sandbox::ChildEnforcement>,
 }
 
 /// Runs the applications. Owned and driven by the master's supervision loop: `boot`
@@ -282,6 +289,7 @@ pub struct Manager {
 
 impl Manager {
     pub fn new(apps: Vec<App>) -> Manager {
+        let kernel_abi = crate::sandbox::kernel_abi();
         let apps = apps
             .into_iter()
             .map(|app| {
@@ -290,7 +298,12 @@ impl Manager {
                 if app.schedule {
                     workers.push(Worker::new(Role::Schedule));
                 }
+                let sandbox = app
+                    .sandbox
+                    .as_ref()
+                    .map(|sb| crate::sandbox::child_enforcement(sb, kernel_abi));
                 Running {
+                    sandbox,
                     app,
                     live: None,
                     live_dir: None,
@@ -314,6 +327,21 @@ impl Manager {
 
     pub fn boot(&mut self) {
         for r in &mut self.apps {
+            if let Some(e) = &r.sandbox {
+                match (
+                    &e.missing,
+                    r.app.sandbox.as_ref().is_some_and(|s| s.required),
+                ) {
+                    (None, _) => tracing::info!(app = %r.app.name, level = e.level,
+                        kernel_abi = e.kernel_abi, "app sandbox: Landlock applies"),
+                    (Some(m), false) => tracing::warn!(app = %r.app.name, level = e.level,
+                        missing = %m, "app sandbox: not all of it applies on this kernel"),
+                    (Some(m), true) => tracing::error!(app = %r.app.name, missing = %m,
+                        "app sandbox is REQUIRED and cannot be enforced here — the \
+                         application will not be started. Fix the kernel or drop \
+                         sandbox_required."),
+                }
+            }
             r.begin(Why::Boot);
         }
         self.publish_status();
@@ -409,6 +437,7 @@ impl Manager {
                     .iter()
                     .any(|w| w.role == Role::Schedule && w.pid > 0),
                 last_error: r.last_error.clone(),
+                sandbox: r.sandbox.clone(),
             })
             .collect();
         if let Ok(mut s) = STATUS.lock() {
@@ -815,21 +844,53 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
         c.env("SERVER_HOST", "127.0.0.1")
             .env("SERVER_PORT", p.to_string());
     }
+    // Built here, entered by the child: kept open until the child has exec'd.
+    let ruleset = child_ruleset(app, dir)?;
     #[cfg(target_os = "linux")]
-    // SAFETY: prctl is async-signal-safe. If the master dies without its shutdown path
-    // (SIGKILL, OOM), the application is told to stop instead of holding its port forever.
-    unsafe {
-        c.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
+    {
+        use std::os::fd::AsRawFd;
+        let fd = ruleset.as_ref().map_or(-1, |f| f.as_raw_fd());
+        // SAFETY: prctl and the two calls in `enter_child` are async-signal-safe. If the
+        // master dies without its shutdown path (SIGKILL, OOM), the application is told to
+        // stop instead of holding its port forever.
+        unsafe {
+            c.pre_exec(move || {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if fd >= 0 {
+                    crate::sandbox::enter_child(fd)?;
+                }
+                Ok(())
+            });
+        }
     }
     let child = c.spawn()?;
+    drop(ruleset);
     let pid = child.id() as i32;
     track(pid);
     // The master's waitpid loop reaps it; the handle owns nothing that needs closing.
     drop(child);
     Ok(pid)
+}
+
+/// The Landlock ruleset for one of `app`'s processes in `dir`: `None` when it has no
+/// sandbox or this kernel enforces none of it, an error when it must have one and cannot.
+fn child_ruleset(app: &App, dir: &Path) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    let Some(sb) = &app.sandbox else {
+        return Ok(None);
+    };
+    let e = crate::sandbox::child_enforcement(sb, crate::sandbox::kernel_abi());
+    if sb.required {
+        if let Some(m) = &e.missing {
+            return Err(std::io::Error::other(format!(
+                "sandbox_required, and this kernel cannot enforce {m}"
+            )));
+        }
+    }
+    if e.level == "none" {
+        return Ok(None);
+    }
+    crate::sandbox::prepare_child(sb, dir)
+        .map_err(|e| std::io::Error::other(format!("app sandbox: {e}")))
 }
 
 /// Ask `/up` until it answers below 500, the deadline passes, or the master cancels.

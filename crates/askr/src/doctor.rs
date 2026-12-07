@@ -216,7 +216,7 @@ fn resolve(
 ///
 /// Deliberately not a full dotenv implementation: this reads it to *report*, and a value
 /// it misparses produces a wrong warning rather than wrong behaviour.
-fn read_env(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+pub(crate) fn read_env(path: &std::path::Path) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else {
         return out;
@@ -229,6 +229,8 @@ fn read_env(path: &std::path::Path) -> std::collections::HashMap<String, String>
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        let k = k.trim();
+        let k = k.strip_prefix("export ").unwrap_or(k);
         let v = v.trim();
         let v = v
             .strip_prefix('"')

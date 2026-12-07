@@ -34,7 +34,7 @@ warning that names it and the key it was probably meant to be — at startup and
 | `upstream` | string or list | — | Forward every request the docroot has no file for to this HTTP server (`"127.0.0.1:8000"`, or a list to spread over and fail over between) instead of running PHP — for an application that is its own server, such as [Laravel Rust](LARAVEL-RUST.md). Plain-HTTP `host:port` only. |
 | `upstream_timeout` | int | `60` | Seconds to wait for the upstream's response headers before answering `504`. |
 | `upstream_retry` | int | `10` | Seconds to keep retrying while the upstream **refuses** connections (it is restarting), before answering `502`. `0` = answer `502` at once. |
-| `[server.app]` | table | — | An application that is its own HTTP server, run by Askr: started on a port of Askr's choosing, deployed beside the running build on a reload and swapped to once `/up` answers, with its `queue:work` and `schedule:work`. Instead of `upstream`. Keys: `command`, `dir`, `queue`, `schedule`, `release`, `env`, `ready_timeout`, `drain` — see [Laravel Rust](LARAVEL-RUST.md#let-askr-run-it). |
+| `[server.app]` | table | — | An application that is its own HTTP server, run by Askr: started on a port of Askr's choosing, deployed beside the running build on a reload and swapped to once `/up` answers, with its `queue:work` and `schedule:work`. Instead of `upstream`. Keys: `command`, `dir`, `queue`, `schedule`, `release`, `env`, `ready_timeout`, `drain`, `sandbox_write`, `sandbox_connect`, `sandbox_required` — see [Laravel Rust](LARAVEL-RUST.md#let-askr-run-it). |
 | `app_id` | string | — | A name for this application (`shop`): lowercase letters, digits, `.`, `_`, `-`. Its data is kept apart from other applications' under this name instead of under its docroot, so the same name is the same application on every host and under every path. Needed to keep applications apart in the durable SQL backends; see [Storage backends](STORAGE_BACKEND.md#one-application-per-l2-database). Unset, the docroot names it. |
 | `workers` | string | `auto` | Number of worker processes, or `auto` (= CPU cores). |
 | `max_requests` | int | `0` | Recycle each worker after N requests (`0` = never). |
@@ -56,6 +56,10 @@ warning that names it and the key it was probably meant to be — at startup and
 | `sandbox` | bool | `false` | Linux hardening: seccomp no-exec. See [Sandbox](SANDBOX.md). |
 | `sandbox_write` | path[] | `[]` | Landlock: writes allowed only under these paths (enables the FS restriction). |
 | `sandbox_required` | bool | `false` | Refuse to serve if the sandbox doesn't fully apply. Needs `sandbox_write`. |
+| `output_guard` | bool | `false` | Withhold a response that carries one of the application's secrets (`APP_KEY`, `*_PASSWORD`, `*_SECRET`, … from the environment and `.env`) or the canary Askr plants. See [Output guard](OUTPUT-GUARD.md). |
+| `output_guard_env` | string[] | `[]` | More variables to guard, e.g. `["OPENAI_API_KEY"]`. Needs `output_guard`. |
+| `output_guard_patterns` | bool | `false` | Also withhold well-known key shapes (`sk_live_…`, PEM private keys, …). Needs `output_guard`. |
+| `output_guard_canary` | string | `ASKR_CANARY` | The canary's variable name. Needs `output_guard`. |
 
 ### `[worker]`
 

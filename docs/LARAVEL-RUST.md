@@ -66,6 +66,9 @@ queue   = 1
 | `env` | — | Environment for every process, as a table: `env = { RUST_LOG = "info" }`. It comes on top of Askr's own environment and the application's `.env`. `SERVER_HOST` and `SERVER_PORT` are Askr's to set. |
 | `ready_timeout` | `30` | Seconds a new build gets to answer `/up`. |
 | `drain` | `25` | Seconds an old process gets to finish after SIGTERM, before SIGKILL. The application's own `SERVER_SHUTDOWN_TIMEOUT` is 20. |
+| `sandbox_write` | `[]` | Linux: every process of the application may write only under these paths, relative to `dir`. Usually `["storage", "/tmp"]`. See [Sandbox](SANDBOX.md#applications-askr-runs). |
+| `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. |
+| `sandbox_required` | `false` | Don't start it unless the kernel enforces all of the sandbox. |
 
 `upstream_timeout` and `upstream_retry` apply as they do to `upstream`. `upstream` and `app`
 can't both be set on the same server or site. `--cow` can't run applications.
@@ -119,6 +122,10 @@ On Linux the processes also get SIGTERM if Askr itself is killed.
 **Output.** The application's stdout and stderr go where Askr's go (the journal, under
 systemd). Each process runs in its own process group, so Ctrl+C in a terminal reaches Askr,
 which then stops the application in order.
+
+**Secrets.** With `output_guard = true` under `[server]`, a response from the application
+that carries one of its secrets — `APP_KEY`, `DB_PASSWORD`, `*_SECRET`, read from its `.env`
+— is withheld. See [Output guard](OUTPUT-GUARD.md).
 
 **Limits.** The processes inherit Askr's limits. Set `LimitNOFILE=65535` in Askr's unit:
 the binary doesn't raise its own limit, and running out shows up as "unable to open

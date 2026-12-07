@@ -35,6 +35,8 @@ pub struct Info {
     /// region at request time; the status document reports both, side by side.
     pub sandbox: bool,
     pub sandbox_required: bool,
+    /// `output_guard`, as configured. What it guards and withheld comes from the metrics.
+    pub output_guard: bool,
 }
 
 /// Start the admin server on its own thread. Never blocks the caller.
@@ -428,6 +430,17 @@ fn status_json(info: &Info) -> String {
             landlock_abi: abi,
         }
     };
+    let output_guard = info.output_guard.then(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let m = crate::metrics::Metrics::get();
+        let load = |f: fn(&crate::metrics::Metrics) -> u64| m.map_or(0, f);
+        GuardDoc {
+            secrets: load(|m| m.guard_secrets.load(Relaxed)),
+            withheld: load(|m| m.guard_blocked.load(Relaxed)),
+            canary: load(|m| m.guard_canary.load(Relaxed)),
+            unscanned: load(|m| m.guard_unscanned.load(Relaxed)),
+        }
+    });
     let (state_bleed, state_bleed_dropped) = crate::bleed::snapshot();
     to_json(&StatusDoc {
         version: env!("CARGO_PKG_VERSION"),
@@ -451,6 +464,7 @@ fn status_json(info: &Info) -> String {
         rollout: s.rollout,
         apps: crate::managed::status(),
         sandbox,
+        output_guard,
         pids: s.pids,
         workers,
     })
@@ -619,6 +633,9 @@ struct StatusDoc {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     apps: Vec<crate::managed::Status>,
     sandbox: SandboxDoc,
+    /// Absent when the output guard is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_guard: Option<GuardDoc>,
     workers: Vec<WorkerDoc>,
     pids: Vec<i32>,
 }
@@ -666,6 +683,17 @@ struct SandboxDoc {
     seccomp: u64,
     landlock: u64,
     landlock_abi: u64,
+}
+
+/// What the output guard did. `canary` above 0 means something printed the whole
+/// environment; `unscanned` counts upstream responses it could not read (compressed).
+#[derive(serde::Serialize)]
+struct GuardDoc {
+    /// Variables guarded, as the last worker to start counted them.
+    secrets: u64,
+    withheld: u64,
+    canary: u64,
+    unscanned: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -1233,6 +1261,7 @@ mod tests {
             record_dir: None,
             sandbox: false,
             sandbox_required: false,
+            output_guard: false,
         };
         let doc: serde_json::Value =
             serde_json::from_str(&status_json(&info)).expect("the status document must parse");
@@ -1267,6 +1296,7 @@ mod tests {
             record_dir: None,
             sandbox: true,
             sandbox_required: false,
+            output_guard: true,
         };
         for (name, body) in [
             ("status", status_json(&info)),

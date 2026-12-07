@@ -302,7 +302,13 @@ where
             };
             match tokio::time::timeout(up.timeout, client.request(request)).await {
                 Ok(Ok(resp)) => {
-                    return response(resp, head_request, ctx.accept_encoding).await;
+                    return response(
+                        resp,
+                        head_request,
+                        ctx.accept_encoding,
+                        (ctx.authority, parts.uri.path()),
+                    )
+                    .await;
                 }
                 // Nothing was sent: safe to send again, whatever the method.
                 Ok(Err(e)) if e.is_connect() => {
@@ -479,15 +485,40 @@ async fn response(
     resp: Response<hyper::body::Incoming>,
     head_request: bool,
     accept_encoding: &str,
+    (host, path): (&str, &str),
 ) -> Response<ResBody> {
     let (mut parts, body) = resp.into_parts();
+    let guard = crate::guard::get();
+    if let Some(hit) = guard.and_then(|g| g.scan_header_map(&parts.headers)) {
+        crate::guard::report(&hit, host, path, false);
+        return super::withheld();
+    }
     let connection_listed = listed_in_connection(&parts.headers);
     for name in HOP_BY_HOP.iter().chain(connection_listed.iter()) {
         parts.headers.remove(name);
     }
     parts.version = Version::HTTP_11;
 
-    if let Some(len) = compress_candidate(&parts, head_request, accept_encoding) {
+    // A body the upstream compressed is bytes the guard cannot read. Counted, so the
+    // status document says how much went by unread.
+    let encoded = parts
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let guard = match guard {
+        Some(_) if encoded => {
+            crate::guard::note_unscanned();
+            None
+        }
+        g => g,
+    };
+    let compress_len = compress_candidate(&parts, head_request, accept_encoding);
+    // A body of known, modest size is read whole when the guard is on, so a secret in it
+    // becomes a 500 rather than a 200 cut off midway.
+    let guard_len = guard
+        .and(guard_candidate(&parts, head_request))
+        .filter(|_| compress_len.is_none());
+    if let Some(len) = compress_len.or(guard_len) {
         let content_type = parts
             .headers
             .get(header::CONTENT_TYPE)
@@ -504,6 +535,13 @@ async fn response(
                 );
             }
         };
+        if let Some(hit) = guard.and_then(|g| g.scan(&bytes)) {
+            crate::guard::report(&hit, host, path, false);
+            return super::withheld();
+        }
+        if compress_len.is_none() {
+            return Response::from_parts(parts, full(bytes));
+        }
         if let Some((enc, compressed)) =
             crate::compress::maybe(&bytes, &content_type, accept_encoding)
         {
@@ -522,12 +560,43 @@ async fn response(
     }
 
     let body = body.map_err(std::io::Error::other).boxed();
-    Response::from_parts(parts, body)
+    let Some(g) = guard else {
+        return Response::from_parts(parts, body);
+    };
+    let body = crate::guard::GuardBody::new(body, g, host.to_string(), path.to_string());
+    Response::from_parts(parts, body.boxed())
 }
 
 /// The body length to buffer for compression, when this response may be compressed: a
 /// compressible type the upstream left uncompressed, of a known length small enough to
 /// hold, never an event stream, and a client that accepts an encoding we speak.
+/// The body length to read whole for the output guard: a known length up to
+/// [`GUARD_BUFFER`], and not an event stream, which is meant to arrive as it is written.
+fn guard_candidate(parts: &hyper::http::response::Parts, head_request: bool) -> Option<u64> {
+    if head_request {
+        return None;
+    }
+    let event_stream = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.trim_start().starts_with("text/event-stream"));
+    if event_stream {
+        return None;
+    }
+    let len: u64 = parts
+        .headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    (len <= GUARD_BUFFER).then_some(len)
+}
+
+/// Bodies up to this size are read whole when the output guard is on.
+const GUARD_BUFFER: u64 = 1 << 20;
+
 fn compress_candidate(
     parts: &hyper::http::response::Parts,
     head_request: bool,

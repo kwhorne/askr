@@ -115,6 +115,17 @@ pub struct AppSpec {
     /// Seconds an old process gets to finish after SIGTERM (default 25).
     #[serde(default)]
     pub drain: Option<u64>,
+    /// Landlock (Linux): every process of the application may write only under these
+    /// paths, relative to `dir` unless absolute. Reads stay open.
+    #[serde(default)]
+    pub sandbox_write: Vec<PathBuf>,
+    /// Landlock (Linux 6.7+): the TCP ports the application may connect to, e.g.
+    /// `[443, 5432, 6379]`. Empty: not restricted.
+    #[serde(default)]
+    pub sandbox_connect: Vec<u16>,
+    /// Do not start the application unless the kernel enforces all of the sandbox.
+    #[serde(default)]
+    pub sandbox_required: bool,
 }
 
 /// `upstream = "127.0.0.1:8000"`, or several to spread over and fail over between:
@@ -222,6 +233,7 @@ fn resolve_backend(
     let drain = spec.drain.unwrap_or(crate::managed::defaults::DRAIN);
     anyhow::ensure!(ready >= 1, "{place} app.ready_timeout must be at least 1");
     anyhow::ensure!(drain >= 1, "{place} app.drain must be at least 1");
+    let sandbox = app_sandbox(spec, place)?;
     let name = b.host.unwrap_or("server").to_string();
     let slot = apps.len();
     let up = crate::server::Upstream::managed(
@@ -250,8 +262,64 @@ fn resolve_backend(
         release,
         ready_timeout: std::time::Duration::from_secs(ready),
         drain: std::time::Duration::from_secs(drain),
+        sandbox,
     });
     Ok(Some(std::sync::Arc::new(up)))
+}
+
+/// `output_guard_*` without `output_guard` would do nothing, silently; a canary name the
+/// environment cannot hold would never be planted.
+fn check_output_guard(s: &ServerSection) -> Result<()> {
+    let extras = !s.output_guard_env.is_empty()
+        || s.output_guard_patterns
+        || s.output_guard_canary.is_some();
+    anyhow::ensure!(
+        s.output_guard || !extras,
+        "server.output_guard_* is set but output_guard is not — set output_guard = true"
+    );
+    let valid = |n: &str| {
+        !n.is_empty()
+            && !n.starts_with(|c: char| c.is_ascii_digit())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if let Some(c) = &s.output_guard_canary {
+        anyhow::ensure!(
+            valid(c),
+            "server.output_guard_canary {c:?} is not a variable name"
+        );
+    }
+    for n in &s.output_guard_env {
+        anyhow::ensure!(
+            valid(n),
+            "server.output_guard_env {n:?} is not a variable name"
+        );
+    }
+    Ok(())
+}
+
+/// `app.sandbox_*`, checked. `None` when neither a write path nor a port is set.
+fn app_sandbox(spec: &AppSpec, place: &str) -> Result<Option<crate::sandbox::ChildSandbox>> {
+    anyhow::ensure!(
+        spec.sandbox_write.iter().all(|p| !p.as_os_str().is_empty()),
+        "{place} app.sandbox_write has an empty path"
+    );
+    anyhow::ensure!(
+        !spec.sandbox_connect.contains(&0),
+        "{place} app.sandbox_connect has port 0"
+    );
+    if spec.sandbox_write.is_empty() && spec.sandbox_connect.is_empty() {
+        anyhow::ensure!(
+            !spec.sandbox_required,
+            "{place} app.sandbox_required needs app.sandbox_write or app.sandbox_connect — \
+             there is no sandbox to require"
+        );
+        return Ok(None);
+    }
+    Ok(Some(crate::sandbox::ChildSandbox {
+        write: spec.sandbox_write.clone(),
+        connect: spec.sandbox_connect.clone(),
+        required: spec.sandbox_required,
+    }))
 }
 
 /// Resolve an `upstream` and its timing keys into the runtime form. Timing keys without
@@ -468,6 +536,19 @@ pub struct ServerSection {
     /// Landlock-writable paths (enables the filesystem restriction).
     #[serde(default)]
     pub sandbox_write: Vec<PathBuf>,
+    /// Withhold a response that contains one of the application's secrets or the canary
+    /// (see `crate::guard`).
+    #[serde(default)]
+    pub output_guard: bool,
+    /// Variables to guard besides the ones named like secrets, e.g. `["OPENAI_API_KEY"]`.
+    #[serde(default)]
+    pub output_guard_env: Vec<String>,
+    /// Also withhold the shapes of well-known keys (Stripe live keys, private keys, …).
+    #[serde(default)]
+    pub output_guard_patterns: bool,
+    /// The canary's environment variable (default `ASKR_CANARY`).
+    #[serde(default)]
+    pub output_guard_canary: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -802,6 +883,10 @@ impl Default for ServerSection {
             sandbox: false,
             sandbox_required: false,
             sandbox_write: Vec::new(),
+            output_guard: false,
+            output_guard_env: Vec::new(),
+            output_guard_patterns: false,
+            output_guard_canary: None,
         }
     }
 }
@@ -1157,6 +1242,7 @@ impl FileConfig {
         };
 
         let max_body_size = crate::parse_size(&self.server.max_body_size)?;
+        check_output_guard(&self.server)?;
 
         if let Some(script) = &self.worker.script {
             anyhow::ensure!(
@@ -1414,6 +1500,15 @@ impl FileConfig {
                     || !self.server.sandbox_write.is_empty(),
                 sandbox_required: self.server.sandbox_required,
                 sandbox_write: self.server.sandbox_write,
+                output_guard: crate::guard::Settings {
+                    enabled: self.server.output_guard,
+                    env: self.server.output_guard_env,
+                    patterns: self.server.output_guard_patterns,
+                    canary: self
+                        .server
+                        .output_guard_canary
+                        .unwrap_or_else(|| crate::guard::DEFAULT_CANARY.into()),
+                },
                 shadow_to: self.server.shadow_to,
                 shadow_sample: self.server.shadow_sample,
                 http3: self.server.http3,
@@ -1789,6 +1884,32 @@ mod tests {
             "[server]\nlisten = \"127.0.0.1:1\"\nroot = \".\"\n{toml}"
         ))?;
         resolve_pusher_apps(&cfg.pusher)
+    }
+
+    #[test]
+    fn output_guard_keys_need_the_guard_and_real_variable_names() {
+        let server = |extra: &str| -> ServerSection {
+            let cfg: FileConfig = toml::from_str(&format!(
+                "[server]\nlisten = \"127.0.0.1:1\"\nroot = \"public\"\n{extra}"
+            ))
+            .unwrap();
+            cfg.server
+        };
+        assert!(check_output_guard(&server("")).is_ok());
+        assert!(
+            check_output_guard(&server("output_guard = true\noutput_guard_patterns = true"))
+                .is_ok()
+        );
+        let err = |t: &str| check_output_guard(&server(t)).unwrap_err().to_string();
+        assert!(err("output_guard_patterns = true").contains("set output_guard = true"));
+        assert!(err("output_guard_env = [\"X\"]").contains("set output_guard = true"));
+        assert!(
+            err("output_guard = true\noutput_guard_canary = \"MY-CANARY\"")
+                .contains("not a variable name")
+        );
+        assert!(
+            err("output_guard = true\noutput_guard_env = [\"1X\"]").contains("not a variable name")
+        );
     }
 
     #[test]

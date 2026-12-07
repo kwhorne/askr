@@ -3,6 +3,25 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Added
+
+- **Output guard** (`[server] output_guard = true`, `--output-guard`). A response that
+  carries one of the application's secrets — `APP_KEY`, `*_PASSWORD`, `*_SECRET`, … read
+  from the environment and each application's `.env`, as written, JSON- or HTML-escaped —
+  or the canary Askr plants in the environment (`ASKR_CANARY`) is withheld: a buffered one
+  becomes a 500 before a byte leaves, a streamed one is cut off at the chunk that holds
+  it. PHP and upstream responses alike. `output_guard_env` names more variables,
+  `output_guard_patterns` adds well-known key shapes. Logged by name, never by value, and
+  counted in `/api/status` under `output_guard`. See [docs/OUTPUT-GUARD.md](docs/OUTPUT-GUARD.md).
+- **A Landlock sandbox for applications Askr runs** (`[server.app]` / `[site.app]`):
+  `sandbox_write` limits where every process of the application may write,
+  `sandbox_connect` which TCP ports it may connect to (Linux 6.7+), and
+  `sandbox_required` keeps it from starting on a kernel that can't enforce that.
+  `/api/status` reports what each application got under `apps[].sandbox`. See
+  [docs/SANDBOX.md](docs/SANDBOX.md#applications-askr-runs).
+
 ## 1.10.1 — 2026-12-02
 
 Fixes found in an outside review of 1.10.0. The one that matters most: a broadcast event

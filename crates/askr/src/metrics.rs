@@ -97,6 +97,12 @@ pub struct Metrics {
     pub sandbox_landlock: AtomicU64,
     /// The Landlock ABI in force (0 = none / not applied).
     pub sandbox_landlock_abi: AtomicU64,
+    /// Output guard: responses withheld, how many of them for the canary, upstream
+    /// responses it could not read (compressed), and the variables it guards.
+    pub guard_blocked: AtomicU64,
+    pub guard_canary: AtomicU64,
+    pub guard_unscanned: AtomicU64,
+    pub guard_secrets: AtomicU64,
 }
 
 static METRICS_PTR: AtomicPtr<Metrics> = AtomicPtr::new(ptr::null_mut());
