@@ -39,6 +39,9 @@ Each `[[egress.route]]` is one API:
 | `header` | `Authorization` | The header the key goes in. |
 | `value` | `Bearer {secret}` | The header's value; `{secret}` is replaced by the key. |
 | `timeout` | `300` | Seconds to wait for the API's response headers. Long, because a model answering without streaming sends nothing until it is done. |
+| `paths` | any | Path prefixes on `target` the route allows. See [Limits](#limits). |
+| `methods` | any | Methods the route allows, in capitals: `["POST"]`. |
+| `rate` | — | Requests a minute, with bursts up to as many. |
 
 `[egress]` itself:
 
@@ -76,11 +79,84 @@ Most SDKs take a base URL, so only that setting changes: `withBaseUri()` on the
 Laravel `Http::` call. Give the SDK any placeholder as its key if it insists on one:
 Askr replaces the header it goes in.
 
+## Limits
+
+A route with no limits forwards whatever the application sends to that API. An
+attacker inside the application gets the same: they can list your files at OpenAI, or
+issue refunds through Stripe. Give the route what the application needs and nothing
+more:
+
+```toml
+[[egress.route]]
+name        = "openai"
+target      = "https://api.openai.com"
+secret_file = "/etc/askr/keys/openai"
+paths       = ["/v1/chat/completions", "/v1/embeddings"]
+methods     = ["POST"]
+rate        = 120        # requests a minute
+```
+
+- **`paths`**: each entry allows itself and what lies below it. `/v1/chat` allows
+  `/v1/chat/completions` but not `/v1/chatter`; end it with `/` (`/v1/models/`) to
+  allow only what is below. Anything else is a `403`. With `paths` set, a path with an
+  encoded `/` or `\` (`%2F`, `%5C`) is refused too, so an API that decodes them can't be
+  led out of the prefix.
+- **`methods`**: anything else is a `405`, with `Allow` listing what is.
+- **`rate`**: a token bucket per route. A burst of up to `rate` requests goes through at
+  once, and after that one request per `60 / rate` seconds. Over it is a `429` with
+  `Retry-After` in seconds; the request isn't sent. The limit is per Askr instance and
+  starts full again when the proxy restarts.
+
+These checks come before the key. A request they turn away never reaches the API.
+
+## In a Laravel application
+
+Keep the API's address in configuration, and point it at the proxy in `.env`:
+
+```php
+// config/services.php
+'openai' => [
+    'url' => env('OPENAI_URL', 'https://api.openai.com/v1'),
+],
+```
+
+```dotenv
+OPENAI_URL=http://127.0.0.1:9180/openai/v1
+```
+
+```php
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\Http;
+
+$answer = Http::baseUrl(config('services.openai.url'))
+    ->timeout(120)
+    // Over the route's rate: wait and try again, a few times.
+    ->retry(3, 2000, fn ($e) => $e instanceof RequestException
+        && $e->response->status() === 429)
+    ->post('chat/completions', [
+        'model' => config('services.openai.model'),
+        'messages' => [['role' => 'user', 'content' => $question]],
+    ])
+    ->json('choices.0.message.content');
+```
+
+No `withToken()`: Askr adds the key. In local development without Askr, set `OPENAI_URL`
+to the API itself and add the token there, or run Askr locally with the same route.
+
+Over a unix socket (`listen = "unix:/run/askr/egress.sock"`), tell curl where the
+socket is. The host in the URL is then ignored:
+
+```php
+Http::withOptions(['curl' => [CURLOPT_UNIX_SOCKET_PATH => '/run/askr/egress.sock']])
+    ->baseUrl('http://localhost/openai/v1')
+    ->post('chat/completions', [/* … */]);
+```
+
 ## What happens to a request
 
 - The first path segment picks the route. The rest of the path and the query go to
   `target`. A path with `..` or `.` segments (plain or percent-encoded) is a `400`, and a
-  name no route has is a `404`.
+  name no route has is a `404`. Then the route's [limits](#limits): `405`, `403`, `429`.
 - The client's own `Authorization`, the route's header, cookies, and `X-Forwarded-*` /
   `Forwarded` are dropped, so the API never learns the visitor's address from it. `Host`
   is the target's. Everything else passes through, the body included.
@@ -91,8 +167,13 @@ Askr replaces the header it goes in.
   A route whose key file can't be read answers `503` and sends nothing.
 
 `GET /api/status` lists each route under `egress[]`: `forwarded` (the API answered,
-whatever the status), `failed` (it didn't), `refused` (no key, or a path the proxy
-turned away), and `secret`: `loaded`, `missing` or `pending`.
+whatever the status), `failed` (it didn't), `refused` (no key, or a method or path the
+route doesn't allow), `limited` (over `rate`), and `secret`: `loaded`, `missing` or
+`pending`.
+
+Every forwarded call is logged at `info` with the route, method, path, status and time
+taken. The query string isn't logged, since the application may have put something in
+it. A refused or limited call is logged as a warning.
 
 ## Rotating a key
 
@@ -132,9 +213,9 @@ refuse to start like that.
 ## What it doesn't cover
 
 - **Using the API while compromised.** An attacker inside the application can make the
-  calls the application could. The proxy keeps them to one API, logs and counts them,
-  and ends when the hole is closed. Per-route rate limits and path allowlists are
-  planned.
+  calls the application could. The proxy keeps them to one API (and, with
+  [limits](#limits), to the paths, methods and rate you allow), logs and counts them,
+  and ends when the hole is closed.
 - **Other processes on the host.** On loopback TCP, any local process can make calls
   through the proxy (though it can't read the key). On a shared host, use
   `listen = "unix:/run/askr/egress.sock"`, which only Askr's user can connect to, and

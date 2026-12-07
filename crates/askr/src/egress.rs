@@ -33,7 +33,7 @@ use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue};
-use hyper::{Request, Response, StatusCode, Uri};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 
 pub mod defaults {
     pub const LISTEN: &str = "127.0.0.1:9180";
@@ -74,6 +74,12 @@ pub struct Route {
     pub value: String,
     pub secret_file: PathBuf,
     pub timeout: Duration,
+    /// Path prefixes on `target` the route allows; empty: any path.
+    pub paths: Vec<String>,
+    /// Methods the route allows; empty: any method.
+    pub methods: Vec<Method>,
+    /// Requests per minute, with bursts up to as many; `None`: no limit.
+    pub rate: Option<u32>,
 }
 
 /// `[egress]`, checked.
@@ -108,6 +114,7 @@ struct Stat {
     forwarded: AtomicU64,
     failed: AtomicU64,
     refused: AtomicU64,
+    limited: AtomicU64,
     /// 0: not read yet, 1: read, 2: could not be read.
     secret: AtomicU8,
 }
@@ -151,8 +158,11 @@ pub struct RouteStatus {
     pub forwarded: u64,
     /// Requests `target` did not answer: connection failures and timeouts.
     pub failed: u64,
-    /// Requests the proxy turned away: a path it does not allow, or no key to send.
+    /// Requests the proxy turned away: a method or path the route does not allow, or no
+    /// key to send.
     pub refused: u64,
+    /// Requests over the route's `rate`, answered 429.
+    pub limited: u64,
     /// `loaded`, `missing` (the file could not be read) or `pending`.
     pub secret: &'static str,
 }
@@ -170,6 +180,7 @@ pub fn status(s: &Settings) -> Vec<RouteStatus> {
                 forwarded: n(|s| &s.forwarded),
                 failed: n(|s| &s.failed),
                 refused: n(|s| &s.refused),
+                limited: n(|s| &s.limited),
                 secret: match st.map_or(0, |s| s.secret.load(Ordering::Relaxed)) {
                     1 => "loaded",
                     2 => "missing",
@@ -520,12 +531,54 @@ struct State {
     settings: Arc<Settings>,
     keys: Keys,
     client: Client,
+    /// One per route with a `rate`.
+    buckets: Vec<Option<std::sync::Mutex<Bucket>>>,
+}
+
+/// A token bucket: `per_minute` requests a minute, and bursts up to as many.
+struct Bucket {
+    per_minute: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(per_minute: u32, now: Instant) -> Bucket {
+        let per_minute = f64::from(per_minute.max(1));
+        Bucket {
+            per_minute,
+            tokens: per_minute,
+            last: now,
+        }
+    }
+
+    /// Let one request through, or say how many seconds until one may go.
+    fn take(&mut self, now: Instant) -> Result<(), u64> {
+        let per_sec = self.per_minute / 60.0;
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * per_sec).min(self.per_minute);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(((1.0 - self.tokens) / per_sec).ceil().max(1.0) as u64)
+        }
+    }
 }
 
 async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
     let state = Arc::new(State {
         keys: Keys::load(&settings),
         client: client(&settings)?,
+        buckets: settings
+            .routes
+            .iter()
+            .map(|r| {
+                r.rate
+                    .map(|n| std::sync::Mutex::new(Bucket::new(n, Instant::now())))
+            })
+            .collect(),
         settings: settings.clone(),
     });
     {
@@ -613,19 +666,43 @@ fn dropped(name: &HeaderName) -> bool {
 }
 
 /// `/{name}/{rest}` → the route and what to ask of its target. `None` for a path that
-/// tries to leave the API's root: `..` and `.` segments, plain or percent-encoded.
+/// tries to leave the API's root: `..` and `.` segments, plain or percent-encoded, and
+/// the `..;` some servers read as `..`.
 fn split(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix('/')?;
     let (name, rest) = rest.split_once('/').unwrap_or((rest, ""));
     let climbs = rest.split('/').any(|seg| {
         let s = seg.to_ascii_lowercase().replace("%2e", ".");
+        let s = s.split(';').next().unwrap_or("");
         s == "." || s == ".."
     });
     (!name.is_empty() && !climbs).then_some((name, rest))
 }
 
+/// Does the route's `paths` allow `rest` (the path on the target, without its leading
+/// `/`)? A prefix matches itself and what lies below it: `/v1/chat` allows
+/// `/v1/chat/completions` but not `/v1/chatter`. With `paths` set, a path with an encoded
+/// `/` or `\` is refused, so a server that decodes them cannot be led out of the prefix.
+fn path_allowed(paths: &[String], rest: &str) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || rest.contains('\\') {
+        return false;
+    }
+    let path = format!("/{rest}");
+    paths.iter().any(|p| {
+        path == *p
+            || (path.starts_with(p.as_str())
+                && (p.ends_with('/') || path[p.len()..].starts_with('/')))
+    })
+}
+
 async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
     let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let started = Instant::now();
     let Some((name, rest)) = split(&path) else {
         return plain(
             StatusCode::BAD_REQUEST,
@@ -644,6 +721,52 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
             f(s).fetch_add(1, Ordering::Relaxed);
         }
     };
+    if !route.methods.is_empty() && !route.methods.contains(&method) {
+        count(|s| &s.refused);
+        tracing::warn!(route = %name, method = %method, path = %path,
+            "egress: a method the route does not allow");
+        let allow = route
+            .methods
+            .iter()
+            .map(Method::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut r = plain(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("askr egress: {name}: {} is not allowed", method),
+        );
+        if let Ok(v) = HeaderValue::from_str(&allow) {
+            r.headers_mut().insert(hyper::header::ALLOW, v);
+        }
+        return r;
+    }
+    if !path_allowed(&route.paths, rest) {
+        count(|s| &s.refused);
+        tracing::warn!(route = %name, method = %method, path = %path,
+            "egress: a path the route does not allow");
+        return plain(
+            StatusCode::FORBIDDEN,
+            format!("askr egress: {name}: not a path this route allows"),
+        );
+    }
+    if let Some(Some(bucket)) = st.buckets.get(i) {
+        let taken = bucket
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(Instant::now());
+        if let Err(wait) = taken {
+            count(|s| &s.limited);
+            tracing::warn!(route = %name, retry_after_secs = wait,
+                "egress: over the route's rate");
+            let mut r = plain(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("askr egress: {name}: over the route's rate"),
+            );
+            r.headers_mut()
+                .insert(hyper::header::RETRY_AFTER, HeaderValue::from(wait));
+            return r;
+        }
+    }
     let Some(key) = st.keys.get(i) else {
         count(|s| &s.refused);
         return plain(
@@ -707,6 +830,11 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
     match tokio::time::timeout(route.timeout, st.client.request(out)).await {
         Ok(Ok(resp)) => {
             count(|s| &s.forwarded);
+            // Every call, so a misuse can be traced after the fact. The path only: a
+            // query string may carry what the application put in it.
+            tracing::info!(route = %name, method = %method, path = %path,
+                status = resp.status().as_u16(), ms = started.elapsed().as_millis() as u64,
+                "egress: forwarded");
             let (mut parts, body) = resp.into_parts();
             let hop: Vec<HeaderName> = parts
                 .headers
@@ -748,6 +876,36 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
             )
         }
     }
+}
+
+/// One of a route's `paths`: a path on the target, from `/`, that the route allows and
+/// everything below it. Nothing that could mean something else to the target: no query,
+/// no percent-encoding, no `.` or `..` segments.
+pub fn parse_path_prefix(s: &str) -> Result<String, String> {
+    if !s.starts_with('/') {
+        return Err(format!("path {s:?} must start with /"));
+    }
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '%' | '\\' | ';'))
+    {
+        return Err(format!(
+            "path {s:?}: a plain path only (no query, %-encoding, ; or \\)"
+        ));
+    }
+    if s.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(format!("path {s:?}: no . or .. segments"));
+    }
+    Ok(s.to_string())
+}
+
+/// One of a route's `methods`: `GET`, `POST`… in capitals.
+pub fn parse_method(s: &str) -> Result<Method, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(format!(
+            "method {s:?}: a method name in capitals, like POST"
+        ));
+    }
+    Method::from_bytes(s.as_bytes()).map_err(|_| format!("method {s:?} is not a method"))
 }
 
 /// `[egress] listen`: `host:port` on loopback, or `unix:/path`.
@@ -901,6 +1059,9 @@ mod tests {
             value: value.into(),
             secret_file: file.clone(),
             timeout: Duration::from_secs(1),
+            paths: Vec::new(),
+            methods: Vec::new(),
+            rate: None,
         };
         std::fs::write(&file, "sk-test-123\n").unwrap();
         let v = read_key(&route("Bearer {secret}")).unwrap();
@@ -917,6 +1078,66 @@ mod tests {
     }
 
     #[test]
+    fn paths_allow_a_prefix_and_what_lies_below_it_and_nothing_beside_it() {
+        let p = vec![
+            "/v1/chat/completions".to_string(),
+            "/v1/models/".to_string(),
+        ];
+        assert!(path_allowed(&[], "anything/at/all"));
+        assert!(path_allowed(&p, "v1/chat/completions"));
+        assert!(path_allowed(&p, "v1/chat/completions/abc"));
+        assert!(path_allowed(&p, "v1/models/gpt"));
+        assert!(!path_allowed(&p, "v1/models"));
+        assert!(!path_allowed(&p, "v1/chat/completionsX"));
+        assert!(!path_allowed(&p, "v1/files"));
+        assert!(!path_allowed(&p, "v1/chat/completions/x%2F..%2F..%2Ffiles"));
+        assert!(!path_allowed(&p, "v1/chat/completions/x%5c..%5cfiles"));
+        assert!(!path_allowed(&p, "v1/chat/completions/x\\..\\files"));
+        // `..` is turned away before this, by `split`, wherever it is.
+        assert_eq!(split("/openai/v1/chat/..;/files"), None);
+        assert_eq!(split("/openai/v1/chat/.%2E;x/files"), None);
+        assert_eq!(split("/openai/v1/a;b"), Some(("openai", "v1/a;b")));
+    }
+
+    #[test]
+    fn route_paths_and_methods_are_checked() {
+        assert!(parse_path_prefix("/v1/chat").is_ok());
+        for bad in [
+            "v1",
+            "/v1?x=1",
+            "/v1/%2e%2e",
+            "/v1/../x",
+            "/v1/ x",
+            "/v1;x",
+            "/a\\b",
+        ] {
+            assert!(parse_path_prefix(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_method("POST").unwrap(), Method::POST);
+        for bad in ["post", "", "PO ST", "P0ST"] {
+            assert!(parse_method(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_rate_lets_a_burst_through_then_one_request_per_share_of_the_minute() {
+        let t0 = Instant::now();
+        let mut b = Bucket::new(60, t0);
+        for _ in 0..60 {
+            assert!(b.take(t0).is_ok());
+        }
+        assert_eq!(b.take(t0), Err(1));
+        assert!(b.take(t0 + Duration::from_millis(1000)).is_ok());
+        assert!(b.take(t0 + Duration::from_millis(1000)).is_err());
+        let mut slow = Bucket::new(2, t0);
+        assert!(slow.take(t0).is_ok() && slow.take(t0).is_ok());
+        assert_eq!(slow.take(t0), Err(30));
+        // Idle time refills it to its burst, not beyond.
+        assert!((0..2).all(|_| slow.take(t0 + Duration::from_secs(3600)).is_ok()));
+        assert!(slow.take(t0 + Duration::from_secs(3600)).is_err());
+    }
+
+    #[test]
     fn a_key_file_inside_what_php_reads_is_refused() {
         let s = Settings {
             listen: Listen::Tcp("127.0.0.1:9180".parse().unwrap()),
@@ -927,6 +1148,9 @@ mod tests {
                 value: "Bearer {secret}".into(),
                 secret_file: "/var/www/app/shared/openai.key".into(),
                 timeout: Duration::from_secs(1),
+                paths: Vec::new(),
+                methods: Vec::new(),
+                rate: None,
             }],
             required: false,
             ca_file: None,

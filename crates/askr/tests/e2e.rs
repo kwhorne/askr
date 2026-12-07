@@ -4007,6 +4007,14 @@ listen = "127.0.0.1:{EGRESS}"
 name = "openai"
 target = "http://127.0.0.1:{ECHO}"
 secret_file = "{KEY}"
+
+[[egress.route]]
+name = "narrow"
+target = "http://127.0.0.1:{ECHO}"
+secret_file = "{KEY}"
+paths = ["/v1/chat"]
+methods = ["POST"]
+rate = 3
 "#
         .replace("{EGRESS}", &egress_port.to_string())
         .replace("{ECHO}", &echo.port.to_string())
@@ -4067,6 +4075,20 @@ secret_file = "{KEY}"
     assert_eq!(via("/openai/v1/%2e%2e/x", &[]).status, 400);
     assert_eq!(via("/stripe/v1/charges", &[]).status, 404);
 
+    // A route with limits: one method, one path and what lies below it, a rate.
+    let r = request_with_body(egress_port, "GET", "/narrow/v1/chat/x", &[], "");
+    assert_eq!(r.status, 405, "{}", r.body);
+    assert_eq!(r.header("allow"), Some("POST"));
+    assert_eq!(via("/narrow/v1/files", &[]).status, 403);
+    assert_eq!(via("/narrow/v1/chatter", &[]).status, 403);
+    assert_eq!(via("/narrow/v1/chat/x%2F..%2F..%2Ffiles", &[]).status, 403);
+    for _ in 0..3 {
+        assert_eq!(via("/narrow/v1/chat/completions", &[]).status, 200);
+    }
+    let r = via("/narrow/v1/chat/completions", &[]);
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert!(r.header("retry-after").is_some(), "{:?}", r.headers);
+
     // A rotated key is read again on reload.
     std::fs::write(&key, "sk-egress-test-second").unwrap();
     s.signal(libc::SIGHUP);
@@ -4088,6 +4110,11 @@ secret_file = "{KEY}"
     assert_eq!(route["secret"], "missing", "{st}");
     assert!(route["forwarded"].as_u64().unwrap() >= 2, "{st}");
     assert!(route["refused"].as_u64().unwrap() >= 1, "{st}");
+    let narrow = &st["egress"][1];
+    assert_eq!(narrow["name"], "narrow", "{st}");
+    assert_eq!(narrow["forwarded"], 3, "{st}");
+    assert_eq!(narrow["refused"], 4, "{st}");
+    assert_eq!(narrow["limited"], 1, "{st}");
 
     // PHP can't read the key file where Landlock can hide it.
     std::fs::write(&key, "sk-egress-test-third").unwrap();

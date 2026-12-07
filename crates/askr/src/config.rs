@@ -912,11 +912,23 @@ pub struct EgressRouteSpec {
     /// Seconds to wait for the API's response headers (default 300).
     #[serde(default)]
     pub timeout: Option<u64>,
+    /// Path prefixes on `target` the route allows (default: any path).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Methods the route allows (default: any method).
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Requests per minute, with bursts up to as many (default: no limit).
+    #[serde(default)]
+    pub rate: Option<u32>,
 }
 
 /// Check `[egress]` and turn it into the runtime form; `None` without routes.
 fn resolve_egress(e: &EgressSection) -> Result<Option<std::sync::Arc<crate::egress::Settings>>> {
-    use crate::egress::{defaults, parse_listen, parse_target, valid_name, Route, MAX_ROUTES};
+    use crate::egress::{
+        defaults, parse_listen, parse_method, parse_path_prefix, parse_target, valid_name, Route,
+        MAX_ROUTES,
+    };
     if e.route.is_empty() {
         anyhow::ensure!(
             e.listen.is_none() && !e.required && e.ca_file.is_none(),
@@ -959,6 +971,22 @@ fn resolve_egress(e: &EgressSection) -> Result<Option<std::sync::Arc<crate::egre
         );
         let timeout = r.timeout.unwrap_or(defaults::TIMEOUT);
         anyhow::ensure!(timeout >= 1, "{place}: timeout must be at least 1");
+        let paths = r
+            .paths
+            .iter()
+            .map(|p| parse_path_prefix(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|m| anyhow::anyhow!("{place}: {m}"))?;
+        let methods = r
+            .methods
+            .iter()
+            .map(|m| parse_method(m))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|m| anyhow::anyhow!("{place}: {m}"))?;
+        anyhow::ensure!(
+            r.rate != Some(0),
+            "{place}: rate must be at least 1 request a minute"
+        );
         routes.push(Route {
             name: r.name.clone(),
             target,
@@ -966,6 +994,9 @@ fn resolve_egress(e: &EgressSection) -> Result<Option<std::sync::Arc<crate::egre
             value,
             secret_file: r.secret_file.clone(),
             timeout: std::time::Duration::from_secs(timeout),
+            paths,
+            methods,
+            rate: r.rate,
         });
     }
     Ok(Some(std::sync::Arc::new(crate::egress::Settings {
@@ -2117,8 +2148,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(s.routes[0].header.as_str(), "x-api-key");
+        let s = egress(&route(
+            "paths = [\"/v1/chat/completions\"]\nmethods = [\"POST\"]\nrate = 60",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.routes[0].paths, ["/v1/chat/completions"]);
+        assert_eq!(s.routes[0].methods, [hyper::Method::POST]);
+        assert_eq!(s.routes[0].rate, Some(60));
 
         for (bad, says) in [
+            (route("paths = [\"v1\"]"), "must start with /"),
+            (route("paths = [\"/v1/../files\"]"), "no . or .."),
+            (route("methods = [\"post\"]"), "capitals"),
+            (route("rate = 0"), "at least 1 request"),
             (
                 "[egress]\nrequired = true".to_string(),
                 "no [[egress.route]]",
