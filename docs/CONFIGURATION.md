@@ -400,6 +400,35 @@ Pusher error `4001`, which tells the client not to retry). `[pusher] secret` is 
 it would be a second, unscoped way in. Their events do not reach `/askr/events` (SSE), which
 has no notion of apps.
 
+### `[egress]`
+
+A proxy that adds API keys to the application's outgoing requests, so the keys never
+reach PHP. See [Egress proxy](EGRESS.md).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `listen` | string | `127.0.0.1:9180` | Loopback `host:port`, or `unix:/path`. |
+| `required` | bool | `false` | Refuse to start unless the key files can be hidden from PHP (Landlock). |
+| `ca_file` | path | — | Extra PEM roots for `https` targets. |
+
+#### `[[egress.route]]`
+
+```toml
+[[egress.route]]
+name        = "openai"                   # called as http://127.0.0.1:9180/openai/…
+target      = "https://api.openai.com"
+secret_file = "/etc/askr/keys/openai"    # outside the application; chmod 600
+```
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | — | First path segment. Letters, digits, `-`, `_`. Unique. |
+| `target` | string | — | `https://host[:port]`; `http://` only to loopback. No path. |
+| `secret_file` | path | — | The key. Absolute; refused inside anything the workers read. |
+| `header` | string | `Authorization` | The header the key goes in. |
+| `value` | string | `Bearer {secret}` | The header's value. |
+| `timeout` | integer | `300` | Seconds to wait for the response headers. |
+
 ### `[record]`
 
 | Key | Type | Meaning |

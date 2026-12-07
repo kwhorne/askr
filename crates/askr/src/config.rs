@@ -51,6 +51,9 @@ pub struct FileConfig {
     /// Rate limits: `[[ratelimit]] path = "/api/*" limit = 60`.
     #[serde(default)]
     pub ratelimit: Vec<RateLimitRule>,
+    /// The egress proxy: API keys that never reach PHP. See `crate::egress`.
+    #[serde(default)]
+    pub egress: EgressSection,
     /// Keys in the file that no section has, one warning each, filled in by
     /// [`FileConfig::parse`]. Not a key itself.
     #[serde(skip)]
@@ -873,6 +876,106 @@ pub struct PusherSection {
     pub app: Vec<PusherAppSpec>,
 }
 
+/// `[egress]`: a proxy that adds API keys to the application's outgoing requests, so the
+/// keys never reach PHP. See `crate::egress`.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct EgressSection {
+    /// `127.0.0.1:9180` (the default) or `unix:/path`. Loopback only.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Refuse to start unless the key files can be hidden from PHP (Landlock).
+    #[serde(default)]
+    pub required: bool,
+    /// PEM certificates to trust for `https` targets, besides the system's.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// `[[egress.route]]`: one outside API each.
+    #[serde(default)]
+    pub route: Vec<EgressRouteSpec>,
+}
+
+/// One `[[egress.route]]`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct EgressRouteSpec {
+    /// The first path segment the application calls it by: `/openai/v1/…`.
+    pub name: String,
+    /// `https://api.openai.com`: where its requests go, and nowhere else.
+    pub target: String,
+    /// The file the key is in. Absolute, and outside the application.
+    pub secret_file: PathBuf,
+    /// The header the key goes in (default `Authorization`).
+    #[serde(default)]
+    pub header: Option<String>,
+    /// The header's value, with `{secret}` for the key (default `Bearer {secret}`).
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Seconds to wait for the API's response headers (default 300).
+    #[serde(default)]
+    pub timeout: Option<u64>,
+}
+
+/// Check `[egress]` and turn it into the runtime form; `None` without routes.
+fn resolve_egress(e: &EgressSection) -> Result<Option<std::sync::Arc<crate::egress::Settings>>> {
+    use crate::egress::{defaults, parse_listen, parse_target, valid_name, Route, MAX_ROUTES};
+    if e.route.is_empty() {
+        anyhow::ensure!(
+            e.listen.is_none() && !e.required && e.ca_file.is_none(),
+            "[egress] has settings but no [[egress.route]] — nothing to proxy"
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        e.route.len() <= MAX_ROUTES,
+        "[egress]: at most {MAX_ROUTES} routes"
+    );
+    let listen = parse_listen(e.listen.as_deref().unwrap_or(defaults::LISTEN))
+        .map_err(|m| anyhow::anyhow!("[egress] {m}"))?;
+    if let Some(f) = &e.ca_file {
+        anyhow::ensure!(f.is_file(), "[egress] ca_file {} not found", f.display());
+    }
+    let mut routes: Vec<Route> = Vec::new();
+    for r in &e.route {
+        let place = format!("[[egress.route]] {:?}", r.name);
+        anyhow::ensure!(
+            valid_name(&r.name),
+            "{place}: name must be letters, digits, - and _ (it is the first path segment)"
+        );
+        anyhow::ensure!(
+            !routes.iter().any(|o| o.name == r.name),
+            "{place}: the name is used by another route"
+        );
+        let target = parse_target(&r.target).map_err(|m| anyhow::anyhow!("{place}: {m}"))?;
+        anyhow::ensure!(
+            r.secret_file.is_absolute(),
+            "{place}: secret_file must be an absolute path"
+        );
+        let header = r.header.as_deref().unwrap_or(defaults::HEADER);
+        let header = hyper::header::HeaderName::from_bytes(header.as_bytes())
+            .map_err(|_| anyhow::anyhow!("{place}: header {header:?} is not a header name"))?;
+        let value = r.value.clone().unwrap_or_else(|| defaults::VALUE.into());
+        anyhow::ensure!(
+            value.contains("{secret}"),
+            "{place}: value {value:?} has no {{secret}} for the key to go in"
+        );
+        let timeout = r.timeout.unwrap_or(defaults::TIMEOUT);
+        anyhow::ensure!(timeout >= 1, "{place}: timeout must be at least 1");
+        routes.push(Route {
+            name: r.name.clone(),
+            target,
+            header,
+            value,
+            secret_file: r.secret_file.clone(),
+            timeout: std::time::Duration::from_secs(timeout),
+        });
+    }
+    Ok(Some(std::sync::Arc::new(crate::egress::Settings {
+        listen,
+        routes,
+        required: e.required,
+        ca_file: e.ca_file.clone(),
+    })))
+}
+
 /// One `[[pusher.app]]`: the `REVERB_APP_ID`, `REVERB_APP_KEY` and `REVERB_APP_SECRET`
 /// (or `PUSHER_APP_*`) an application is configured with.
 #[derive(Debug, Deserialize, Clone)]
@@ -1480,13 +1583,28 @@ impl FileConfig {
             anyhow::ensure!(s.is_file(), "scheduler.script not found: {}", s.display());
         }
         let pusher_apps = resolve_pusher_apps(&self.pusher)?;
-        Ok(self.assemble(Checked {
+        let egress = resolve_egress(&self.egress)?;
+        if let Some(e) = &egress {
+            // Every application Askr runs is kept from the key files, and may reach the
+            // proxy even where its own connections are limited.
+            for a in &mut apps {
+                let sb = a.sandbox.get_or_insert_with(Default::default);
+                sb.hide.extend(e.secret_files());
+                if let (false, Some(port)) = (sb.connect.is_empty(), e.port()) {
+                    if !sb.connect.contains(&port) {
+                        sb.connect.push(port);
+                    }
+                }
+            }
+        }
+        let r = self.assemble(Checked {
             listen,
             docroot,
             front,
             upstream,
             apps,
             pusher_apps,
+            egress,
             sidecar_docroot,
             scheduler_docroot,
             sites,
@@ -1494,7 +1612,16 @@ impl FileConfig {
             max_body_size,
             admin_listen,
             acme_http,
-        }))
+        });
+        if let Some(e) = &r.config.egress {
+            let mut readable = crate::sandbox::worker_reallow(&r.config);
+            for a in &r.config.apps {
+                let dirs = vec![a.dir.clone()];
+                readable.extend(crate::sandbox::with_link_targets(dirs));
+            }
+            crate::egress::check_outside(e, &readable)?;
+        }
+        Ok(r)
     }
 
     /// The one place a runtime [`Config`] — and the rest of [`Resolved`] — is built.
@@ -1521,6 +1648,7 @@ impl FileConfig {
             upstream,
             apps,
             pusher_apps,
+            egress,
             sidecar_docroot,
             scheduler_docroot,
             sites,
@@ -1608,6 +1736,7 @@ impl FileConfig {
                 app_id: self.server.app_id.clone(),
                 upstream,
                 apps,
+                egress,
             },
             workers,
             workers_min: self.server.workers_min.unwrap_or(workers).max(1),
@@ -1735,6 +1864,8 @@ fn accepted_keys(table: &[&str]) -> &'static [&'static str] {
         ["server", "app"] | ["site", "app"] => fields_of::<AppSpec>(),
         ["pusher", "app"] => fields_of::<PusherAppSpec>(),
         ["ratelimit"] => fields_of::<RateLimitRule>(),
+        ["egress"] => fields_of::<EgressSection>(),
+        ["egress", "route"] => fields_of::<EgressRouteSpec>(),
         _ => &[],
     }
 }
@@ -1939,6 +2070,8 @@ pub(crate) struct Checked {
     pub apps: Vec<crate::managed::App>,
     /// `[[pusher.app]]`, checked.
     pub pusher_apps: Vec<crate::pusher::PusherApp>,
+    /// `[egress]`, checked; `None` without routes.
+    pub egress: Option<std::sync::Arc<crate::egress::Settings>>,
     /// The application the queue workers and `[[sidecar]]` commands serve.
     pub sidecar_docroot: PathBuf,
     /// The application the scheduler runs for.
@@ -1959,6 +2092,84 @@ mod tests {
             "[server]\nlisten = \"127.0.0.1:1\"\nroot = \".\"\n{toml}"
         ))?;
         resolve_pusher_apps(&cfg.pusher)
+    }
+
+    #[test]
+    fn egress_routes_are_checked_before_anything_runs() {
+        let egress = |toml: &str| -> Result<Option<std::sync::Arc<crate::egress::Settings>>> {
+            let cfg = FileConfig::parse(&format!(
+                "[server]\nlisten = \"127.0.0.1:1\"\nroot = \".\"\n{toml}"
+            ))?;
+            resolve_egress(&cfg.egress)
+        };
+        let route = |extra: &str| {
+            format!(
+                "[[egress.route]]\nname = \"openai\"\ntarget = \"https://api.openai.com\"\n\
+                 secret_file = \"/etc/askr/keys/openai\"\n{extra}"
+            )
+        };
+        assert!(egress("").unwrap().is_none());
+        let s = egress(&route("")).unwrap().unwrap();
+        assert_eq!(s.routes[0].header.as_str(), "authorization");
+        assert_eq!(s.routes[0].value, "Bearer {secret}");
+        assert_eq!(s.port(), Some(9180));
+        let s = egress(&route("header = \"x-api-key\"\nvalue = \"{secret}\""))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.routes[0].header.as_str(), "x-api-key");
+
+        for (bad, says) in [
+            (
+                "[egress]\nrequired = true".to_string(),
+                "no [[egress.route]]",
+            ),
+            (
+                format!("[egress]\nlisten = \"0.0.0.0:9180\"\n{}", route("")),
+                "loopback",
+            ),
+            (route("value = \"Bearer\""), "no {secret}"),
+            (route("timeout = 0"), "at least 1"),
+            (
+                route("").replace("https://api.openai.com", "http://api.openai.com"),
+                "in the clear",
+            ),
+            (
+                route("").replace("/etc/askr/keys/openai", "keys/openai"),
+                "absolute",
+            ),
+            (
+                route("").replace("name = \"openai\"", "name = \"open ai\""),
+                "letters",
+            ),
+            (
+                format!("{}\n{}", route(""), route("")),
+                "used by another route",
+            ),
+        ] {
+            let e = egress(&bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: expected {says:?} in {e}");
+        }
+    }
+
+    /// A key file the workers must be able to read anyway — here, beside the docroot —
+    /// would be a key PHP can read. Refused when the config is resolved.
+    #[test]
+    fn an_egress_key_inside_the_application_is_refused() {
+        let dir = std::env::temp_dir().join(format!("askr-egress-inside-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/index.php"), "<?php").unwrap();
+        std::fs::write(dir.join("openai.key"), "sk").unwrap();
+        let cfg = FileConfig::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:1\"\nroot = \"{root}\"\n\
+             [[egress.route]]\nname = \"openai\"\ntarget = \"https://api.openai.com\"\n\
+             secret_file = \"{key}\"\n",
+            root = dir.join("public").display(),
+            key = dir.join("openai.key").display(),
+        ))
+        .unwrap();
+        let e = cfg.resolve(1).err().expect("refused").to_string();
+        assert!(e.contains("could read the key"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

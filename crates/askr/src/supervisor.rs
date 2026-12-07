@@ -271,6 +271,7 @@ pub fn trigger_reload() {
 /// which has nothing to do with the applications.
 pub fn trigger_deploy() {
     crate::managed::request_deploy();
+    crate::egress::signal(libc::SIGHUP); // read the key files again
     begin_reload();
 }
 
@@ -436,6 +437,7 @@ pub(crate) fn supervise(
         crate::managed::init();
     }
     let mut apps = crate::managed::Manager::new(config.apps.clone());
+    let mut egress = crate::egress::Supervisor::new(config.egress.clone());
     START_TIME.store(now_secs(), Ordering::SeqCst);
     let listen_fd: RawFd = listener.as_raw_fd();
 
@@ -479,6 +481,11 @@ pub(crate) fn supervise(
                     Kind::Queue | Kind::Command => &config.sidecar_docroot,
                 };
                 crate::ns::set(&crate::ns::for_docroot(ns_root));
+                // Queue jobs, the scheduler and sidecar commands run the application's
+                // code too; the web worker does this with the rest of its sandbox.
+                if kind != Kind::Web {
+                    crate::egress::hide_here(&config);
+                }
                 let code = match kind {
                     Kind::Web => {
                         let inherited = unsafe { std::net::TcpListener::from_raw_fd(listen_fd) };
@@ -529,6 +536,9 @@ pub(crate) fn supervise(
         }
     };
 
+    // The egress proxy first, while this process is still single-threaded, and before
+    // any worker could call it.
+    egress.start();
     for i in 0..workers {
         // Only the floor number of queue workers start now; the autoscaler adds
         // more (up to queue_max) when the backlog grows.
@@ -569,6 +579,7 @@ pub(crate) fn supervise(
                 .iter()
                 .map(|a| (a.name.clone(), a.slot))
                 .collect(),
+            egress: config.egress.clone(),
         };
         crate::admin::spawn(addr, info);
     }
@@ -612,6 +623,9 @@ pub(crate) fn supervise(
             let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if pid <= 0 {
                 break; // 0 = none exited yet, -1 = no children
+            }
+            if egress.reaped(pid, status) {
+                continue;
             }
             if !CHILDREN
                 .iter()
@@ -976,12 +990,17 @@ pub(crate) fn supervise(
             apps.shutdown();
         }
         apps.tick();
+        egress.tick();
 
         if SHUTDOWN.load(Ordering::SeqCst)
             && CHILDREN.iter().all(|c| c.load(Ordering::SeqCst) == 0)
             && apps.idle()
         {
-            break;
+            // The proxy last: a draining worker may still be calling it.
+            if egress.idle() {
+                break;
+            }
+            egress.stop();
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -1320,6 +1339,7 @@ pub(crate) fn roll_next() {
 /// reaper) before rolling the rest — a bad deploy takes down one worker, not all.
 extern "C" fn on_reload(_sig: libc::c_int) {
     crate::managed::request_deploy();
+    crate::egress::signal(libc::SIGHUP); // read the key files again
     begin_reload();
 }
 

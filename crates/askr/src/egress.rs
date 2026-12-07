@@ -1,0 +1,938 @@
+//! The egress proxy: API keys that never exist in PHP.
+//!
+//! `[[egress.route]]` names an outside API (`target`), the file its key is in
+//! (`secret_file`) and the header the key goes in. The application calls
+//! `http://127.0.0.1:9180/{name}/…` instead of the API; Askr adds the header and sends the
+//! request on to `target`, and to nothing else. The key is in no environment, no `.env`,
+//! no `config()` and no PHP process's memory, so a hole in the application — a `dd()`
+//! left in, an exposed debug page, code that reads files it should not — can use the API
+//! through the proxy while it lasts, but cannot carry the key away.
+//!
+//! Where the key lives is the whole point, so:
+//!
+//! * The proxy is a process of its own, forked by the master before the workers and
+//!   embedding no PHP. It reads the key files itself, after the fork: the master never
+//!   reads them, so no worker inherits them, not even one respawned later.
+//! * It is not dumpable: `/proc/<pid>/mem` and core dumps are closed to the user it runs
+//!   as (Linux).
+//! * The workers, and every application Askr runs, cannot read the key files: they are
+//!   hidden with Landlock, as `sandbox_hide` hides paths (Linux 5.13+). Without
+//!   Landlock the files are readable by PHP and the guarantee does not hold; Askr says so
+//!   at startup, and `required = true` refuses to start instead.
+//!
+//! SIGHUP (a reload) makes the proxy read the key files again, so a rotated key is
+//! picked up without a restart.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::{Request, Response, StatusCode, Uri};
+
+pub mod defaults {
+    pub const LISTEN: &str = "127.0.0.1:9180";
+    pub const HEADER: &str = "Authorization";
+    pub const VALUE: &str = "Bearer {secret}";
+    /// Seconds to wait for the API's response headers. Long: a model answering without
+    /// streaming sends nothing until it is done.
+    pub const TIMEOUT: u64 = 300;
+}
+
+/// Routes one Askr proxies.
+pub const MAX_ROUTES: usize = 32;
+
+/// Where the proxy listens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listen {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl std::fmt::Display for Listen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Listen::Tcp(a) => write!(f, "http://{a}"),
+            Listen::Unix(p) => write!(f, "unix:{}", p.display()),
+        }
+    }
+}
+
+/// One `[[egress.route]]`, checked.
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub name: String,
+    /// `scheme://authority`, nothing else.
+    pub target: Uri,
+    pub header: HeaderName,
+    /// The header's value, with `{secret}` where the key goes.
+    pub value: String,
+    pub secret_file: PathBuf,
+    pub timeout: Duration,
+}
+
+/// `[egress]`, checked.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub listen: Listen,
+    pub routes: Vec<Route>,
+    /// Refuse to start unless the key files can be hidden from PHP.
+    pub required: bool,
+    /// Extra roots to trust for `https` targets, besides the system's.
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Settings {
+    pub fn secret_files(&self) -> Vec<PathBuf> {
+        self.routes.iter().map(|r| r.secret_file.clone()).collect()
+    }
+
+    /// The TCP port, for `sandbox_connect`.
+    pub fn port(&self) -> Option<u16> {
+        match &self.listen {
+            Listen::Tcp(a) => Some(a.port()),
+            Listen::Unix(_) => None,
+        }
+    }
+}
+
+// --- counters, in shared memory so the admin plane (in the master) can read them ------
+
+#[repr(C)]
+struct Stat {
+    forwarded: AtomicU64,
+    failed: AtomicU64,
+    refused: AtomicU64,
+    /// 0: not read yet, 1: read, 2: could not be read.
+    secret: AtomicU8,
+}
+
+static STATS: AtomicPtr<[Stat; MAX_ROUTES]> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Map the counters. In the master, before the proxy is forked.
+pub fn init() {
+    if !STATS.load(Ordering::SeqCst).is_null() {
+        return;
+    }
+    let size = std::mem::size_of::<[Stat; MAX_ROUTES]>();
+    // SAFETY: anonymous shared mapping; zeroed is every counter at 0.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if p != libc::MAP_FAILED {
+        STATS.store(p as *mut [Stat; MAX_ROUTES], Ordering::SeqCst);
+    }
+}
+
+fn stat(i: usize) -> Option<&'static Stat> {
+    let p = STATS.load(Ordering::SeqCst);
+    // SAFETY: mapped for the life of the process; only atomics inside.
+    (!p.is_null()).then(|| unsafe { &(*p)[i.min(MAX_ROUTES - 1)] })
+}
+
+/// One route, as `/api/status` shows it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteStatus {
+    pub name: String,
+    pub target: String,
+    /// Requests sent to `target` that it answered, whatever the status.
+    pub forwarded: u64,
+    /// Requests `target` did not answer: connection failures and timeouts.
+    pub failed: u64,
+    /// Requests the proxy turned away: a path it does not allow, or no key to send.
+    pub refused: u64,
+    /// `loaded`, `missing` (the file could not be read) or `pending`.
+    pub secret: &'static str,
+}
+
+pub fn status(s: &Settings) -> Vec<RouteStatus> {
+    s.routes
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let st = stat(i);
+            let n = |f: fn(&Stat) -> &AtomicU64| st.map_or(0, |s| f(s).load(Ordering::Relaxed));
+            RouteStatus {
+                name: r.name.clone(),
+                target: r.target.to_string().trim_end_matches('/').to_string(),
+                forwarded: n(|s| &s.forwarded),
+                failed: n(|s| &s.failed),
+                refused: n(|s| &s.refused),
+                secret: match st.map_or(0, |s| s.secret.load(Ordering::Relaxed)) {
+                    1 => "loaded",
+                    2 => "missing",
+                    _ => "pending",
+                },
+            }
+        })
+        .collect()
+}
+
+// --- the master's side ------------------------------------------------------------------
+
+/// The proxy's pid, for signals from a signal handler.
+static PID: AtomicI32 = AtomicI32::new(0);
+
+/// Signal the proxy. Async-signal-safe: the reload handler calls it.
+pub fn signal(sig: libc::c_int) {
+    let pid = PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
+
+/// Keeps the proxy running: started with the workers, restarted after 1, 2, 4… up to 30
+/// seconds if it dies, and stopped last, once nothing that could call it is left.
+pub struct Supervisor {
+    settings: Option<Arc<Settings>>,
+    since: Instant,
+    retry_at: Option<Instant>,
+    delay: Duration,
+    stopped: bool,
+}
+
+impl Supervisor {
+    pub fn new(settings: Option<Arc<Settings>>) -> Supervisor {
+        Supervisor {
+            settings,
+            since: Instant::now(),
+            retry_at: None,
+            delay: Duration::from_secs(1),
+            stopped: false,
+        }
+    }
+
+    pub fn start(&mut self) {
+        let Some(s) = self.settings.clone() else {
+            return;
+        };
+        match spawn(&s) {
+            Ok(pid) => {
+                PID.store(pid, Ordering::SeqCst);
+                self.since = Instant::now();
+                tracing::info!(pid, listen = %s.listen, routes = s.routes.len(), "egress proxy started");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, retry_in = ?self.delay, "egress proxy: could not start");
+                self.retry_at = Some(Instant::now() + self.delay);
+                self.delay = (self.delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+
+    /// A child the master reaped. Returns whether it was the proxy.
+    pub fn reaped(&mut self, pid: i32, status: libc::c_int) -> bool {
+        if pid <= 0 || PID.load(Ordering::SeqCst) != pid {
+            return false;
+        }
+        PID.store(0, Ordering::SeqCst);
+        if self.stopped {
+            return true;
+        }
+        if self.since.elapsed() >= Duration::from_secs(30) {
+            self.delay = Duration::from_secs(1);
+        }
+        let how = if libc::WIFSIGNALED(status) {
+            format!("signal {}", libc::WTERMSIG(status))
+        } else {
+            format!("exit {}", libc::WEXITSTATUS(status))
+        };
+        tracing::error!(pid, status = %how, retry_in = ?self.delay, "egress proxy exited; restarting");
+        self.retry_at = Some(Instant::now() + self.delay);
+        self.delay = (self.delay * 2).min(Duration::from_secs(30));
+        true
+    }
+
+    pub fn tick(&mut self) {
+        if self.stopped {
+            return;
+        }
+        if self.retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.retry_at = None;
+            self.start();
+        }
+    }
+
+    /// Stop it: SIGTERM, once. Called when the workers and applications are gone.
+    pub fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            signal(libc::SIGTERM);
+        }
+    }
+
+    /// No proxy process is running.
+    pub fn idle(&self) -> bool {
+        PID.load(Ordering::SeqCst) == 0
+    }
+}
+
+/// Fork the proxy. In the child this never returns.
+fn spawn(settings: &Arc<Settings>) -> std::io::Result<i32> {
+    // SAFETY: the child resets what it inherited and builds its own runtime; the master
+    // forks its workers the same way.
+    match unsafe { libc::fork() } {
+        -1 => Err(std::io::Error::last_os_error()),
+        0 => {
+            child_setup();
+            let code = match run(settings.clone()) {
+                Ok(()) => 0,
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "egress proxy failed");
+                    1
+                }
+            };
+            std::process::exit(code)
+        }
+        pid => Ok(pid),
+    }
+}
+
+/// The master's signal handlers are no business of this process's — its SIGHUP handler
+/// would roll the workers from here — and nobody should read its memory.
+fn child_setup() {
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        #[cfg(target_os = "linux")]
+        {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        }
+    }
+}
+
+/// Before anything forks: say what the proxy does and what this host makes of it, and
+/// refuse what cannot work.
+pub fn preflight(s: &Settings) -> anyhow::Result<()> {
+    if let Listen::Tcp(addr) = &s.listen {
+        std::net::TcpListener::bind(addr)
+            .map_err(|e| anyhow::anyhow!("[egress] listen {addr}: {e}"))?;
+    }
+    for r in &s.routes {
+        use std::os::unix::fs::PermissionsExt;
+        // Metadata only: the master never reads a key.
+        let meta = std::fs::metadata(&r.secret_file).map_err(|e| {
+            anyhow::anyhow!(
+                "[[egress.route]] {}: secret_file {}: {e}",
+                r.name,
+                r.secret_file.display()
+            )
+        })?;
+        anyhow::ensure!(
+            meta.is_file(),
+            "[[egress.route]] {}: secret_file {} is not a file",
+            r.name,
+            r.secret_file.display()
+        );
+        if meta.permissions().mode() & 0o077 != 0 {
+            tracing::warn!(route = %r.name, file = %r.secret_file.display(),
+                "egress: the key file is readable by other users on this host; chmod 600 it");
+        }
+    }
+    let abi = crate::sandbox::kernel_abi();
+    if abi == 0 {
+        anyhow::ensure!(
+            !s.required,
+            "[egress] required = true, and this system cannot hide the key files from PHP \
+             (it needs Landlock: Linux 5.13 or newer). Without that, the application could \
+             read the key straight from its file. Drop `required` to run anyway."
+        );
+        tracing::warn!(
+            "egress: this system has no Landlock, so the key files are NOT hidden from PHP \
+             — the application could read them directly. The proxy still keeps the keys out \
+             of the environment and the application's configuration. Set [egress] required \
+             = true to refuse to run like this."
+        );
+    }
+    for r in &s.routes {
+        tracing::info!(route = %r.name, target = %r.target, url = %format!("{}/{}", s.listen, r.name),
+            "egress route");
+    }
+    Ok(())
+}
+
+/// The paths a worker must not read: the key files.
+pub fn hidden(settings: Option<&Settings>) -> Vec<PathBuf> {
+    settings.map(Settings::secret_files).unwrap_or_default()
+}
+
+/// Hide the key files from this process, which runs the application's code without the
+/// worker sandbox: a worker with `sandbox` off, a queue worker, the scheduler, a
+/// `[[sidecar]]` command. With `required`, a process that can't have them hidden exits
+/// rather than run.
+pub fn hide_here(config: &crate::server::Config) {
+    let Some(e) = &config.egress else {
+        return;
+    };
+    let hidden =
+        crate::sandbox::hide_only(e.secret_files(), crate::sandbox::worker_reallow(config));
+    if !hidden && e.required {
+        tracing::error!(
+            "[egress] required = true, and the key files could not be hidden from this \
+             process — refusing to run"
+        );
+        std::process::exit(78);
+    }
+}
+
+/// A key file inside something PHP must read is a key PHP can read: the hiding grants
+/// those directories whole. Refused, with where to put it instead.
+pub fn check_outside(s: &Settings, readable: &[PathBuf]) -> anyhow::Result<()> {
+    for r in &s.routes {
+        let file = r
+            .secret_file
+            .canonicalize()
+            .unwrap_or_else(|_| r.secret_file.clone());
+        if let Some(dir) = readable.iter().find(|d| file.starts_with(d)) {
+            anyhow::bail!(
+                "[[egress.route]] {}: secret_file {} is inside {}, which the application \
+                 must be able to read — so it could read the key too. Keep key files outside \
+                 the application and Askr's own directory, e.g. /etc/askr/keys or \
+                 /run/credentials (systemd LoadCredential).",
+                r.name,
+                r.secret_file.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+// --- the proxy process ------------------------------------------------------------------
+
+fn run(settings: Arc<Settings>) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("askr-egress")
+        .enable_all()
+        .build()?;
+    rt.block_on(serve(settings))
+}
+
+/// The keys, as header values ready to send. `None`: the file could not be read.
+struct Keys(std::sync::RwLock<Vec<Option<HeaderValue>>>);
+
+impl Keys {
+    fn load(s: &Settings) -> Keys {
+        let k = Keys(std::sync::RwLock::new(Vec::new()));
+        k.reload(s);
+        k
+    }
+
+    fn reload(&self, s: &Settings) {
+        let values: Vec<Option<HeaderValue>> = s
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let v = read_key(r);
+                if let Some(st) = stat(i) {
+                    st.secret
+                        .store(if v.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
+                }
+                match v {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::error!(route = %r.name, file = %r.secret_file.display(),
+                            error = %e, "egress: no key for this route; its requests get 503");
+                        None
+                    }
+                }
+            })
+            .collect();
+        if let Ok(mut k) = self.0.write() {
+            *k = values;
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<HeaderValue> {
+        self.0.read().ok()?.get(i).cloned().flatten()
+    }
+}
+
+/// The header value for `r`: its file's contents, without the trailing newline an editor
+/// leaves, put into `value`. Never logged.
+fn read_key(r: &Route) -> Result<HeaderValue, String> {
+    let raw = std::fs::read_to_string(&r.secret_file).map_err(|e| e.kind().to_string())?;
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("the file is empty".into());
+    }
+    let mut v = HeaderValue::from_str(&r.value.replace("{secret}", key))
+        .map_err(|_| "the key is not a valid header value".to_string())?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+type Client = hyper_util::client::legacy::Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Incoming,
+>;
+
+fn client(s: &Settings) -> anyhow::Result<Client> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for e in &native.errors {
+        tracing::warn!(error = %e, "egress: a system root certificate could not be loaded");
+    }
+    roots.add_parsable_certificates(native.certs);
+    if let Some(f) = &s.ca_file {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let pem = std::fs::read(f).map_err(|e| anyhow::anyhow!("ca_file {}: {e}", f.display()))?;
+        for c in CertificateDer::pem_slice_iter(&pem) {
+            roots.add(c?)?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(Duration::from_secs(10)));
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(http);
+    Ok(
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build(https),
+    )
+}
+
+struct State {
+    settings: Arc<Settings>,
+    keys: Keys,
+    client: Client,
+}
+
+async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
+    let state = Arc::new(State {
+        keys: Keys::load(&settings),
+        client: client(&settings)?,
+        settings: settings.clone(),
+    });
+    {
+        let state = state.clone();
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        tokio::spawn(async move {
+            while hup.recv().await.is_some() {
+                state.keys.reload(&state.settings);
+                tracing::info!("egress: key files read again");
+            }
+        });
+    }
+    match &settings.listen {
+        Listen::Tcp(addr) => {
+            let l = tokio::net::TcpListener::bind(addr).await?;
+            loop {
+                let (stream, _) = l.accept().await?;
+                connection(stream, state.clone());
+            }
+        }
+        Listen::Unix(path) => {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+                std::fs::remove_file(path)?;
+            }
+            let l = tokio::net::UnixListener::bind(path)?;
+            // Only the user Askr runs as may connect.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            loop {
+                let (stream, _) = l.accept().await?;
+                connection(stream, state.clone());
+            }
+        }
+    }
+}
+
+fn connection<S>(stream: S, state: Arc<State>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let svc = hyper::service::service_fn(move |req| {
+            let state = state.clone();
+            async move { Ok::<_, std::convert::Infallible>(handle(req, &state).await) }
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+            .await;
+    });
+}
+
+type Body = BoxBody<Bytes, hyper::Error>;
+
+fn plain(status: StatusCode, msg: String) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(
+            Full::new(Bytes::from(msg + "\n"))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .expect("a static response is valid")
+}
+
+/// Headers never passed on: the connection's own, a client's credentials, and where the
+/// request came from.
+fn dropped(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "host"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "forwarded"
+            | "x-real-ip"
+    ) || name.as_str().starts_with("x-forwarded-")
+}
+
+/// `/{name}/{rest}` → the route and what to ask of its target. `None` for a path that
+/// tries to leave the API's root: `..` and `.` segments, plain or percent-encoded.
+fn split(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix('/')?;
+    let (name, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    let climbs = rest.split('/').any(|seg| {
+        let s = seg.to_ascii_lowercase().replace("%2e", ".");
+        s == "." || s == ".."
+    });
+    (!name.is_empty() && !climbs).then_some((name, rest))
+}
+
+async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
+    let path = req.uri().path().to_string();
+    let Some((name, rest)) = split(&path) else {
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "askr egress: not a path this proxy forwards".into(),
+        );
+    };
+    let Some(i) = st.settings.routes.iter().position(|r| r.name == name) else {
+        return plain(
+            StatusCode::NOT_FOUND,
+            format!("askr egress: no route named {name:?}"),
+        );
+    };
+    let route = &st.settings.routes[i];
+    let count = |f: fn(&Stat) -> &AtomicU64| {
+        if let Some(s) = stat(i) {
+            f(s).fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let Some(key) = st.keys.get(i) else {
+        count(|s| &s.refused);
+        return plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("askr egress: {name}: no key (see Askr's log)"),
+        );
+    };
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let uri: Uri = match format!(
+        "{}/{rest}{query}",
+        route.target.to_string().trim_end_matches('/')
+    )
+    .parse()
+    {
+        Ok(u) => u,
+        Err(_) => {
+            count(|s| &s.refused);
+            return plain(
+                StatusCode::BAD_REQUEST,
+                "askr egress: not a valid path".into(),
+            );
+        }
+    };
+
+    let (parts, body) = req.into_parts();
+    // Headers the client named in Connection are hop-by-hop too.
+    let named: Vec<String> = parts
+        .headers
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let mut out = Request::builder().method(parts.method).uri(uri);
+    if let Some(h) = out.headers_mut() {
+        for (k, v) in &parts.headers {
+            if !dropped(k) && *k != route.header && !named.iter().any(|n| n == k.as_str()) {
+                h.append(k, v.clone());
+            }
+        }
+        if let Some(a) = route.target.authority() {
+            if let Ok(v) = HeaderValue::from_str(a.as_str()) {
+                h.insert(hyper::header::HOST, v);
+            }
+        }
+        h.insert(route.header.clone(), key);
+    }
+    let Ok(out) = out.body(body) else {
+        count(|s| &s.refused);
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "askr egress: not a request it can send".into(),
+        );
+    };
+
+    match tokio::time::timeout(route.timeout, st.client.request(out)).await {
+        Ok(Ok(resp)) => {
+            count(|s| &s.forwarded);
+            let (mut parts, body) = resp.into_parts();
+            let hop: Vec<HeaderName> = parts
+                .headers
+                .keys()
+                .filter(|k| {
+                    matches!(
+                        k.as_str(),
+                        "connection"
+                            | "keep-alive"
+                            | "proxy-connection"
+                            | "te"
+                            | "trailer"
+                            | "transfer-encoding"
+                            | "upgrade"
+                    )
+                })
+                .cloned()
+                .collect();
+            for k in hop {
+                parts.headers.remove(k);
+            }
+            Response::from_parts(parts, body.boxed())
+        }
+        Ok(Err(e)) => {
+            count(|s| &s.failed);
+            tracing::warn!(route = %name, error = %e, "egress: the target did not answer");
+            plain(
+                StatusCode::BAD_GATEWAY,
+                format!("askr egress: {name}: the target did not answer"),
+            )
+        }
+        Err(_) => {
+            count(|s| &s.failed);
+            tracing::warn!(route = %name, timeout_secs = route.timeout.as_secs(),
+                "egress: the target did not answer in time");
+            plain(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("askr egress: {name}: the target did not answer in time"),
+            )
+        }
+    }
+}
+
+/// `[egress] listen`: `host:port` on loopback, or `unix:/path`.
+pub fn parse_listen(s: &str) -> Result<Listen, String> {
+    if let Some(p) = s.strip_prefix("unix:") {
+        let p = PathBuf::from(p);
+        if !p.is_absolute() {
+            return Err(format!("listen {s:?}: a socket path must be absolute"));
+        }
+        return Ok(Listen::Unix(p));
+    }
+    let addr: SocketAddr = s
+        .parse()
+        .map_err(|_| format!("listen {s:?} is neither host:port nor unix:/path"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "listen {s:?}: the proxy sends requests with your keys for whoever reaches it, \
+             so it listens on loopback (127.0.0.1) or a Unix socket only"
+        ));
+    }
+    Ok(Listen::Tcp(addr))
+}
+
+/// `target`: `https://host[:port]`, or `http://` to a loopback address. A key sent in the
+/// clear to another host could be read on the way.
+pub fn parse_target(s: &str) -> Result<Uri, String> {
+    let uri: Uri = s
+        .parse()
+        .map_err(|_| format!("target {s:?} is not a URL"))?;
+    let (Some(scheme), Some(auth)) = (uri.scheme_str(), uri.authority()) else {
+        return Err(format!(
+            "target {s:?} needs a scheme and a host: https://api.example.com"
+        ));
+    };
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err(format!(
+            "target {s:?}: the host only, no path — the path comes from the request"
+        ));
+    }
+    let loopback = matches!(auth.host(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    match scheme {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err(format!(
+                "target {s:?}: plain http would send the key in the clear; use https"
+            ))
+        }
+        _ => return Err(format!("target {s:?}: https only")),
+    }
+    format!("{scheme}://{auth}")
+        .parse()
+        .map_err(|_| format!("target {s:?} is not a URL"))
+}
+
+/// `name`: the first path segment. Letters, digits, `-` and `_`.
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_names_its_route_and_cannot_climb_out_of_the_api() {
+        assert_eq!(
+            split("/openai/v1/responses"),
+            Some(("openai", "v1/responses"))
+        );
+        assert_eq!(split("/openai"), Some(("openai", "")));
+        assert_eq!(split("/openai/"), Some(("openai", "")));
+        for bad in [
+            "/",
+            "//v1",
+            "/openai/../admin",
+            "/openai/v1/%2e%2e/x",
+            "/openai/v1/%2E%2E",
+            "/openai/./v1",
+            "openai/v1",
+        ] {
+            assert_eq!(split(bad), None, "{bad}");
+        }
+        assert_eq!(split("/openai/v1/..x"), Some(("openai", "v1/..x")));
+    }
+
+    #[test]
+    fn targets_are_hosts_over_https_or_loopback() {
+        assert_eq!(
+            parse_target("https://api.openai.com").unwrap().to_string(),
+            "https://api.openai.com/"
+        );
+        assert!(parse_target("https://api.openai.com/").is_ok());
+        assert!(parse_target("http://127.0.0.1:9000").is_ok());
+        assert!(parse_target("http://localhost:9000").is_ok());
+        for bad in [
+            "http://api.openai.com",
+            "https://api.openai.com/v1",
+            "https://api.openai.com?x=1",
+            "ftp://x",
+            "api.openai.com",
+        ] {
+            assert!(parse_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_proxy_listens_on_loopback_or_a_socket_only() {
+        assert_eq!(
+            parse_listen("127.0.0.1:9180"),
+            Ok(Listen::Tcp("127.0.0.1:9180".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_listen("unix:/run/askr/egress.sock"),
+            Ok(Listen::Unix("/run/askr/egress.sock".into()))
+        );
+        assert!(parse_listen("0.0.0.0:9180").is_err());
+        assert!(parse_listen("unix:relative.sock").is_err());
+        assert!(parse_listen("nonsense").is_err());
+    }
+
+    #[test]
+    fn a_client_cannot_send_its_own_credentials_or_origin() {
+        for h in [
+            "authorization",
+            "cookie",
+            "host",
+            "x-forwarded-for",
+            "forwarded",
+            "connection",
+        ] {
+            assert!(dropped(&HeaderName::from_static(h)), "{h}");
+        }
+        for h in ["content-type", "openai-beta", "anthropic-version", "accept"] {
+            assert!(!dropped(&HeaderName::from_static(h)), "{h}");
+        }
+    }
+
+    #[test]
+    fn a_key_file_is_read_without_its_newline_and_never_as_an_invalid_header() {
+        let dir = std::env::temp_dir().join(format!("askr-egress-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("k");
+        let route = |value: &str| Route {
+            name: "x".into(),
+            target: "https://example.com".parse().unwrap(),
+            header: HeaderName::from_static("authorization"),
+            value: value.into(),
+            secret_file: file.clone(),
+            timeout: Duration::from_secs(1),
+        };
+        std::fs::write(&file, "sk-test-123\n").unwrap();
+        let v = read_key(&route("Bearer {secret}")).unwrap();
+        assert_eq!(v, "Bearer sk-test-123");
+        assert!(v.is_sensitive());
+        std::fs::write(&file, "\n").unwrap();
+        assert!(read_key(&route("Bearer {secret}")).is_err());
+        std::fs::write(&file, "a\r\nb").unwrap();
+        assert!(read_key(&route("{secret}")).is_err());
+        std::fs::remove_file(&file).unwrap();
+        let e = read_key(&route("{secret}")).unwrap_err();
+        assert!(!e.contains("sk-"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_file_inside_what_php_reads_is_refused() {
+        let s = Settings {
+            listen: Listen::Tcp("127.0.0.1:9180".parse().unwrap()),
+            routes: vec![Route {
+                name: "openai".into(),
+                target: "https://api.openai.com".parse().unwrap(),
+                header: HeaderName::from_static("authorization"),
+                value: "Bearer {secret}".into(),
+                secret_file: "/var/www/app/shared/openai.key".into(),
+                timeout: Duration::from_secs(1),
+            }],
+            required: false,
+            ca_file: None,
+        };
+        let e = check_outside(&s, &[PathBuf::from("/var/www/app/shared")]).unwrap_err();
+        assert!(e.to_string().contains("could read the key"), "{e}");
+        assert!(check_outside(&s, &[PathBuf::from("/var/www/app/current")]).is_ok());
+    }
+}

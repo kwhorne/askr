@@ -1,0 +1,148 @@
+# Egress proxy: API keys PHP never sees
+
+A Laravel application holds the keys to the APIs it calls (OpenAI, Anthropic, Stripe,
+Postmark…) in `.env`, so they are in its environment, its configuration and its memory.
+Anything that goes wrong inside the application can expose them: a `dd()` left in a
+route, a debug page, an error report, a dependency that reads what it shouldn't, or code
+an attacker got to run. A leaked key works from anywhere until someone rotates it.
+
+With the egress proxy the key isn't in the application. The application calls Askr on
+loopback (`http://127.0.0.1:9180/openai/v1/…`), and Askr adds the key and sends the
+request to the API. If the application is compromised, the attacker can use the API
+through the proxy only while they are in, only against that API, and Askr logs and
+counts every call. They can't take the key with them.
+
+```toml
+[[egress.route]]
+name        = "openai"
+target      = "https://api.openai.com"
+secret_file = "/etc/askr/keys/openai"
+```
+
+```dotenv
+# The application's .env: no key, just where to send the calls
+OPENAI_BASE_URL=http://127.0.0.1:9180/openai/v1
+```
+
+Linux only, in practice: the guarantee depends on [Landlock](SANDBOX.md) hiding the key
+files from PHP. See [What it relies on](#what-it-relies-on).
+
+## Routes
+
+Each `[[egress.route]]` is one API:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | — | The first path segment: `/{name}/…`. Letters, digits, `-` and `_`. |
+| `target` | — | `https://host[:port]`, and nothing else: the request's path follows it. `http://` only to loopback, so a key never travels in the clear. |
+| `secret_file` | — | The file holding the key. Absolute, and outside the application (see below). A trailing newline is ignored. |
+| `header` | `Authorization` | The header the key goes in. |
+| `value` | `Bearer {secret}` | The header's value; `{secret}` is replaced by the key. |
+| `timeout` | `300` | Seconds to wait for the API's response headers. Long, because a model answering without streaming sends nothing until it is done. |
+
+`[egress]` itself:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `listen` | `127.0.0.1:9180` | Where the proxy listens: loopback `host:port`, or `unix:/path` for a socket only Askr's user can connect to. Anything off loopback is refused. |
+| `required` | `false` | Refuse to start unless the key files can be hidden from PHP. |
+| `ca_file` | — | PEM certificates to trust for `https` targets, besides the system's. |
+
+Common APIs:
+
+```toml
+[[egress.route]]
+name        = "anthropic"
+target      = "https://api.anthropic.com"
+secret_file = "/etc/askr/keys/anthropic"
+header      = "x-api-key"
+value       = "{secret}"
+
+[[egress.route]]
+name        = "stripe"
+target      = "https://api.stripe.com"
+secret_file = "/etc/askr/keys/stripe"
+
+[[egress.route]]
+name        = "postmark"
+target      = "https://api.postmarkapp.com"
+secret_file = "/etc/askr/keys/postmark"
+header      = "X-Postmark-Server-Token"
+value       = "{secret}"
+```
+
+Most SDKs take a base URL, so only that setting changes: `withBaseUri()` on the
+`openai-php/client` factory, `api_base` for Stripe's PHP client, or the base URL of a
+Laravel `Http::` call. Give the SDK any placeholder as its key if it insists on one:
+Askr replaces the header it goes in.
+
+## What happens to a request
+
+- The first path segment picks the route. The rest of the path and the query go to
+  `target`. A path with `..` or `.` segments (plain or percent-encoded) is a `400`, and a
+  name no route has is a `404`.
+- The client's own `Authorization`, the route's header, cookies, and `X-Forwarded-*` /
+  `Forwarded` are dropped, so the API never learns the visitor's address from it. `Host`
+  is the target's. Everything else passes through, the body included.
+- Redirects are not followed; the application gets them as they are.
+- Responses stream: a streamed completion (SSE) reaches the application as it is
+  written.
+- An API that doesn't answer is a `502`. One that doesn't answer in `timeout` is a `504`.
+  A route whose key file can't be read answers `503` and sends nothing.
+
+`GET /api/status` lists each route under `egress[]`: `forwarded` (the API answered,
+whatever the status), `failed` (it didn't), `refused` (no key, or a path the proxy
+turned away), and `secret`: `loaded`, `missing` or `pending`.
+
+## Rotating a key
+
+Write the new key to the file and reload (`systemctl reload askr`, `kill -HUP`, or
+`POST /api/reload`). The proxy reads every key file again. There's no restart, and
+requests already in flight finish with the key they had.
+
+## What it relies on
+
+The key has to be somewhere PHP can't reach.
+
+- **A process of its own.** The proxy runs as a separate process, which the master
+  starts before the workers. It contains no PHP, and it reads the key files itself
+  after it starts. The master never reads them, so no worker inherits a key, not even
+  one that is restarted later.
+- **Not dumpable** (Linux). Other processes running as the same user can't read its
+  memory through `/proc/<pid>/mem`, and it leaves no core dump.
+- **Hidden files** (Linux 5.13+, Landlock). Every worker, queue worker, the scheduler,
+  every `[[sidecar]]` command and every
+  [application Askr runs](LARAVEL-RUST.md#let-askr-run-it) is kept from reading the key
+  files, as [`sandbox_hide`](SANDBOX.md#hide-what-the-application-has-no-business-reading)
+  keeps it from hiding paths. Other processes' `/proc` entries are hidden with them. This
+  works without `sandbox = true`: nothing else is restricted.
+- **Key files outside the application.** Hiding a file can't take it out of a directory
+  PHP must read. Askr refuses to start if a `secret_file` is inside the docroot, the
+  directory above it, an application's directory, Askr's own directory, or anything
+  else the workers must read (where `.env` and `storage` links lead, for example). Put the keys
+  in `/etc/askr/keys` (`chmod 600`, owned by Askr's user), or use systemd's
+  `LoadCredential=` and point `secret_file` at `/run/credentials/askr.service/…`. Askr
+  warns about a key file other users can read.
+
+Without Landlock (macOS, or a Linux kernel older than 5.13), the proxy still works and
+still keeps the keys out of the application's environment and configuration. But PHP
+could read a key file directly, and Askr says so at startup. Set `required = true` to
+refuse to start like that.
+
+## What it doesn't cover
+
+- **Using the API while compromised.** An attacker inside the application can make the
+  calls the application could. The proxy keeps them to one API, logs and counts them,
+  and ends when the hole is closed. Per-route rate limits and path allowlists are
+  planned.
+- **Other processes on the host.** On loopback TCP, any local process can make calls
+  through the proxy (though it can't read the key). On a shared host, use
+  `listen = "unix:/run/askr/egress.sock"`, which only Askr's user can connect to, and
+  point the HTTP client at the socket.
+- **Keys PHP needs itself:** `APP_KEY`, database passwords, the secret it verifies
+  incoming webhooks with. The [output guard](OUTPUT-GUARD.md) watches responses for
+  those.
+- **Signed requests.** AWS (SigV4) signs the whole request rather than sending a key in
+  a header, and OAuth refresh flows exchange tokens. Neither fits a header added on the
+  way out.
+- **One instance.** The routes are per Askr, and so are the counters.
