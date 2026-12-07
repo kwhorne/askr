@@ -35,6 +35,11 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   the gap. Only silence counts: a `500` from `/up` is an answer. `apps[].hangs` counts it.
   `health_interval = 0` turns it off. See
   [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#let-askr-run-it).
+- **Deploy one application alone**: `POST /api/reload?app=NAME` deploys that
+  `[site.app]` (or `server` for `[server.app]`) and leaves the other applications and
+  the PHP workers running. An unknown name is a `404` that lists the names; any other
+  query key is a `400`, never a reload of everything. See
+  [docs/ADMIN.md](docs/ADMIN.md#post-apireload).
 
 ### Security
 

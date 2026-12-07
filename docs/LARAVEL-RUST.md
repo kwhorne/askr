@@ -85,7 +85,12 @@ host as `Host` (`localhost` for `[server.app]`), and a `400` from the trusted-ho
 counts as up: the server is answering.
 
 **How a deploy works.** Put the new build in place, then reload as for PHP:
-`systemctl reload askr`, `kill -HUP`, or `POST /api/reload`.
+`systemctl reload askr`, `kill -HUP`, or `POST /api/reload`. That deploys every
+application and rolls the PHP workers. To deploy one application alone, name it:
+`POST /api/reload?app=app.example.com` (the site's first host, or `server` for
+`[server.app]`; `GET /api/status` lists them under `apps[].name`). The other
+applications and the PHP workers are left alone. See
+[Admin](ADMIN.md#post-apireload).
 
 1. The `release` commands run with the new build. One that fails stops here.
 2. The new server starts on a new port, beside the old one, which keeps serving.
@@ -311,5 +316,3 @@ channels yet (see [Features](FEATURES.md#limits)).
 - **WebSocket passthrough.** `Upgrade` requests are not forwarded to the application.
 - **The response cache** applies to PHP only. Upstream responses are never stored.
 - **HTTPS or Unix-socket upstreams.** The application serves neither.
-- **Reloading one application.** A reload deploys every application and rolls every PHP
-  worker. There is no per-site reload yet.

@@ -5,9 +5,10 @@
 //! publishes that port to the web workers through shared memory; the proxy reads it per
 //! request. Nothing in a worker has to be restarted for traffic to move.
 //!
-//! A deploy (SIGHUP, `askr reload`, `POST /api/reload`) starts the new build *beside* the
-//! running one: the `release` commands run first with the new binary, then the new server
-//! starts, and the port is swapped the moment it answers. The old process gets SIGTERM a
+//! A deploy (SIGHUP, `POST /api/reload`, or `POST /api/reload?app=NAME` for one application
+//! alone) starts the new build *beside* the running one: the `release` commands run first
+//! with the new binary, then the new server starts, and the port is swapped the moment it
+//! answers. The old process gets SIGTERM a
 //! second later — Laravel Rust stops accepting and finishes what it has — and SIGKILL only
 //! after `drain`. A build that fails a release command or never answers is stopped, and the
 //! running one keeps serving: a bad deploy never takes traffic.
@@ -30,7 +31,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -146,7 +147,8 @@ fn publish(slot: usize, port: u16) {
 // --- signal-safe bookkeeping ------------------------------------------------------------
 
 static PIDS: [AtomicI32; MAX_PROCS] = [const { AtomicI32::new(0) }; MAX_PROCS];
-static DEPLOY: AtomicBool = AtomicBool::new(false);
+/// Applications asked to deploy, one bit per slot (`MAX_APPS` is 64).
+static DEPLOY: AtomicU64 = AtomicU64::new(0);
 
 fn track(pid: i32) {
     for p in PIDS.iter() {
@@ -181,7 +183,14 @@ pub fn signal_all(sig: libc::c_int) {
 
 /// Ask for a deploy of every application. Async-signal-safe: the SIGHUP handler calls it.
 pub fn request_deploy() {
-    DEPLOY.store(true, Ordering::SeqCst);
+    DEPLOY.fetch_or(u64::MAX, Ordering::SeqCst);
+}
+
+/// Ask for a deploy of the application in `slot` alone.
+pub fn request_deploy_of(slot: usize) {
+    if slot < MAX_APPS {
+        DEPLOY.fetch_or(1 << slot, Ordering::SeqCst);
+    }
 }
 
 // --- status, for the admin plane ----------------------------------------------------------
@@ -419,9 +428,12 @@ impl Manager {
     }
 
     pub fn tick(&mut self) {
-        if !self.stopping && DEPLOY.swap(false, Ordering::SeqCst) {
+        let wanted = DEPLOY.swap(0, Ordering::SeqCst);
+        if !self.stopping && wanted != 0 {
             for r in &mut self.apps {
-                r.begin(Why::Deploy);
+                if wanted & (1 << r.app.slot) != 0 {
+                    r.begin(Why::Deploy);
+                }
             }
         }
         let stopping = self.stopping;

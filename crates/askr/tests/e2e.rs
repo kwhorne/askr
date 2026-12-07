@@ -4783,6 +4783,101 @@ listen = "127.0.0.1:{ADMIN}"
     );
 }
 
+/// `POST /api/reload?app=NAME` deploys that application and nothing else: the other
+/// application keeps its process and build, and the PHP workers are not rolled. A name
+/// Askr doesn't run is a 404, not a reload of everything.
+#[test]
+fn a_reload_can_deploy_one_application_alone() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("app-reload");
+    let (shop, blog) = (dir.join("shop"), dir.join("blog"));
+    let log = dir.join("fake.log");
+    for app in [&shop, &blog] {
+        fake_release(app, "1", &[]);
+        fake_release(app, "2", &[]);
+        point_current(app, "1");
+    }
+    let s = Server::start_in(
+        dir.clone(),
+        &[("index.php", "<?php echo 'php pid=', getmypid();")],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+
+[[site]]
+hosts = ["shop.test"]
+root = "{SHOP}/current/public"
+[site.app]
+command = "fake-app"
+env = { FAKE_LOG = "{LOG}" }
+
+[[site]]
+hosts = ["blog.test"]
+root = "{BLOG}/current/public"
+[site.app]
+command = "fake-app"
+env = { FAKE_LOG = "{LOG}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{SHOP}", shop.to_str().unwrap())
+        .replace("{BLOG}", blog.to_str().unwrap())
+        .replace("{LOG}", log.to_str().unwrap()),
+    );
+    let at = |host: &str| request(s.port, "GET", "/", &[("Host", host)]).body;
+    assert!(
+        at("shop.test").starts_with("version=1"),
+        "{}",
+        s.log_contents()
+    );
+    let blog_pid = pid_in(&at("blog.test"));
+    assert!(at("blog.test").starts_with("version=1"));
+    let php = at("php.test");
+    assert!(php.starts_with("php pid="), "{php}");
+
+    point_current(&shop, "2");
+    point_current(&blog, "2");
+    let r = request(s.admin, "POST", "/api/reload?app=shop.test", &[]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains(r#""app":"shop.test""#), "{}", r.body);
+    wait_for("the shop's new build", Duration::from_secs(10), || {
+        at("shop.test").starts_with("version=2")
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let b = at("blog.test");
+    assert!(b.starts_with("version=1"), "the blog was not deployed: {b}");
+    assert_eq!(pid_in(&b), blog_pid);
+    assert_eq!(at("php.test"), php, "the PHP worker was not rolled");
+
+    let r = request(s.admin, "POST", "/api/reload?app=nope.test", &[]);
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert!(r.body.contains("shop.test, blog.test"), "{}", r.body);
+    let r = request(s.admin, "POST", "/api/reload?site=blog.test", &[]);
+    assert_eq!(r.status, 400, "{}", r.body);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        at("blog.test").starts_with("version=1"),
+        "refused means nothing moved"
+    );
+
+    // Without a query, a reload is still everything.
+    let r = request(s.admin, "POST", "/api/reload", &[]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for("the blog's new build", Duration::from_secs(10), || {
+        at("blog.test").starts_with("version=2")
+    });
+    wait_for("the PHP worker to roll", Duration::from_secs(10), || {
+        let p = at("php.test");
+        p.starts_with("php pid=") && p != php
+    });
+}
+
 #[test]
 fn app_config_mistakes_are_refused_at_startup() {
     for (bad, says) in [
