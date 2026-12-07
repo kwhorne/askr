@@ -267,11 +267,17 @@ pub fn trigger_reload() {
 }
 
 /// A deploy: roll the workers, and replace every application Askr runs with its new
-/// build (`[site.app]`). `askr reload`, SIGHUP and `POST /api/reload` — but not a renewed
-/// certificate, which has nothing to do with the applications.
+/// build (`[site.app]`). SIGHUP and `POST /api/reload` — but not a renewed certificate,
+/// which has nothing to do with the applications.
 pub fn trigger_deploy() {
     crate::managed::request_deploy();
     begin_reload();
+}
+
+/// `POST /api/reload?app=NAME`: deploy one application Askr runs, and nothing else. The
+/// PHP workers serve every PHP site at once, so they are not rolled for it.
+pub fn trigger_deploy_of(slot: usize) {
+    crate::managed::request_deploy_of(slot);
 }
 
 /// Poll the TLS cert (and key) mtime and trigger a graceful reload when it changes,
@@ -558,6 +564,11 @@ pub(crate) fn supervise(
                 .map(|p| p.display().to_string())
                 .collect(),
             output_guard: config.output_guard.enabled,
+            apps: config
+                .apps
+                .iter()
+                .map(|a| (a.name.clone(), a.slot))
+                .collect(),
         };
         crate::admin::spawn(addr, info);
     }

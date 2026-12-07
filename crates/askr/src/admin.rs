@@ -39,6 +39,9 @@ pub struct Info {
     pub sandbox_hide: Vec<String>,
     /// `output_guard`, as configured. What it guards and withheld comes from the metrics.
     pub output_guard: bool,
+    /// The applications Askr runs, by name (as `/api/status` shows it) and slot, for
+    /// `POST /api/reload?app=NAME`.
+    pub apps: Vec<(String, usize)>,
 }
 
 /// Start the admin server on its own thread. Never blocks the caller.
@@ -156,16 +159,76 @@ async fn handle(
         (&Method::GET, "/api/errors") => json(errors_json(&info)),
         (&Method::GET, "/api/why") => why(&req, &info).await,
         (&Method::GET, "/api/routes") => json(to_json(&crate::top::doc())),
-        (&Method::POST, "/api/reload") => {
-            crate::supervisor::trigger_deploy();
-            json(r#"{"ok":true,"action":"reload"}"#.to_string())
-        }
+        (&Method::POST, "/api/reload") => match reload_target(req.uri().query(), &info.apps) {
+            Ok(None) => {
+                crate::supervisor::trigger_deploy();
+                json(r#"{"ok":true,"action":"reload"}"#.to_string())
+            }
+            Ok(Some((name, slot))) => {
+                crate::supervisor::trigger_deploy_of(slot);
+                json(to_json(&serde_json::json!({
+                    "ok": true,
+                    "action": "deploy",
+                    "app": name,
+                })))
+            }
+            Err((status, msg)) => Response::builder()
+                .status(status)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(to_json(
+                    &serde_json::json!({ "error": msg }),
+                ))))
+                .unwrap(),
+        },
         _ => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Full::new(Bytes::from("not found")))
             .unwrap(),
     };
     Ok(resp)
+}
+
+/// What `POST /api/reload` reloads: everything (`None`), or the application `?app=` names.
+/// Any other query is refused rather than ignored: `?site=shop` reloading everything
+/// would be the opposite of what was asked.
+fn reload_target<'a>(
+    query: Option<&str>,
+    apps: &'a [(String, usize)],
+) -> Result<Option<(&'a str, usize)>, (StatusCode, String)> {
+    let Some(q) = query.filter(|q| !q.is_empty()) else {
+        return Ok(None);
+    };
+    let names = || {
+        if apps.is_empty() {
+            "Askr runs no applications here".to_string()
+        } else {
+            let n: Vec<&str> = apps.iter().map(|(n, _)| n.as_str()).collect();
+            format!("the applications are: {}", n.join(", "))
+        }
+    };
+    let mut want = None;
+    for pair in q.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k != "app" || want.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "POST /api/reload takes one query key, app=NAME, to deploy one \
+                     application alone; {}. Without a query it reloads everything.",
+                    names()
+                ),
+            ));
+        }
+        want = Some(crate::explain::percent_decode(v).map_err(|e| (StatusCode::BAD_REQUEST, e))?);
+    }
+    let want = want.unwrap_or_default();
+    match apps.iter().find(|(n, _)| *n == want) {
+        Some((n, slot)) => Ok(Some((n.as_str(), *slot))),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            format!("no application named {want:?}; {}", names()),
+        )),
+    }
 }
 
 /// `askr why`: send the request through this server and report its decisions.
@@ -1166,6 +1229,36 @@ refresh(); setInterval(refresh, 2000);
 #[cfg(test)]
 mod tests {
 
+    /// `?app=` names one application; anything else is refused, never read as "all".
+    #[test]
+    fn a_reload_names_one_application_or_reloads_everything() {
+        use super::{reload_target, StatusCode};
+        let apps = vec![("shop.example".to_string(), 0), ("server".to_string(), 1)];
+        assert_eq!(reload_target(None, &apps), Ok(None));
+        assert_eq!(reload_target(Some(""), &apps), Ok(None));
+        assert_eq!(
+            reload_target(Some("app=shop.example"), &apps),
+            Ok(Some(("shop.example", 0)))
+        );
+        assert_eq!(
+            reload_target(Some("app=server"), &apps),
+            Ok(Some(("server", 1)))
+        );
+        let (st, msg) = reload_target(Some("app=blog.example"), &apps).unwrap_err();
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert!(msg.contains("shop.example, server"), "{msg}");
+        for bad in [
+            "site=shop.example",
+            "app=server&app=shop.example",
+            "app=server&x=1",
+        ] {
+            let (st, _) = reload_target(Some(bad), &apps).unwrap_err();
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let (_, msg) = reload_target(Some("app=x"), &[]).unwrap_err();
+        assert!(msg.contains("runs no applications"), "{msg}");
+    }
+
     /// DNS rebinding is the attack this stops, and the reason it needs stopping at
     /// `Host` rather than at `Origin`: after the rebind the browser believes the
     /// request is same-origin and says so, or says nothing at all.
@@ -1269,6 +1362,7 @@ mod tests {
             sandbox_required: false,
             sandbox_hide: Vec::new(),
             output_guard: false,
+            apps: Vec::new(),
         };
         let doc: serde_json::Value =
             serde_json::from_str(&status_json(&info)).expect("the status document must parse");
@@ -1305,6 +1399,7 @@ mod tests {
             sandbox_required: false,
             sandbox_hide: vec!["/home".into()],
             output_guard: true,
+            apps: Vec::new(),
         };
         for (name, body) in [
             ("status", status_json(&info)),

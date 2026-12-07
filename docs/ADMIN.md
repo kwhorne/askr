@@ -64,7 +64,7 @@ curl -H "Authorization: Bearer $ASKR_ADMIN_TOKEN" http://host:9000/api/status
 | `GET` | `/` | HTML dashboard (auto-refreshing) with a reload button. |
 | `GET` | `/api/status` | Supervisor status as JSON (incl. per-worker RSS). |
 | `GET` | `/api/metrics` | Traffic metrics as JSON (throughput, latency, PHP vs I/O). |
-| `POST` | `/api/reload` | Trigger a graceful rolling reload. |
+| `POST` | `/api/reload` | Trigger a graceful rolling reload; `?app=NAME` deploys one application alone. |
 | `GET` | `/api/why?url=…` | What the server decides about one request, and why. What `askr why` calls. |
 | `GET` | `/api/routes` | Per-route totals since start: requests, PHP and total time, 5xx, bytes, cache hits/misses, latency buckets. What `askr top` reads. |
 
@@ -221,7 +221,19 @@ curl -X POST http://127.0.0.1:9000/api/reload
 
 Triggers the same graceful **rolling reload** as `SIGHUP`: workers are restarted
 one at a time, so there's no downtime. Use this to pick up new PHP code after a
-deploy.
+deploy. With `[server.app]` or `[site.app]` it deploys every application as well.
+
+```bash
+curl -X POST 'http://127.0.0.1:9000/api/reload?app=shop.example.com'
+# {"ok":true,"action":"deploy","app":"shop.example.com"}
+```
+
+`?app=NAME` deploys that one application and nothing else. The other applications
+keep running, and the PHP workers are not rolled. `NAME` is as `/api/status` shows it
+under `apps[].name`: the site's first host, or `server` for `[server.app]`. A name
+Askr doesn't run answers `404` with the names it does. Any other query key answers
+`400` rather than reloading everything. There is no reload of one PHP site: the PHP
+workers serve every site, so they always roll together.
 
 ### `GET /api/why`
 
