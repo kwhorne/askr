@@ -4337,6 +4337,161 @@ key = "blog-key"
 secret = "blog-secret"
 "#;
 
+/// Subscribe to a presence channel the way Echo does after `/broadcasting/auth`: with
+/// `channel_data` and its signature. Returns the reply.
+fn presence_subscribe(ws: &mut Ws, sid: &str, secret: &str, channel: &str, user: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{sid}:{channel}:{user}").as_bytes());
+    let sig: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let msg = serde_json::json!({
+        "event": "pusher:subscribe",
+        "data": {"channel": channel, "auth": format!("key:{sig}"), "channel_data": user},
+    });
+    ws.send(&msg.to_string());
+    ws.recv(Duration::from_secs(5))
+        .expect("a subscription reply")
+}
+
+/// The `data` of a Pusher frame, which the protocol sends as a JSON string.
+fn pusher_data(frame: &str) -> (String, serde_json::Value) {
+    let v: serde_json::Value = serde_json::from_str(frame).unwrap();
+    let data = serde_json::from_str(v["data"].as_str().unwrap_or("null")).unwrap();
+    (v["event"].as_str().unwrap_or("").to_string(), data)
+}
+
+/// Presence channels list who is there, across workers, and announce who comes and goes:
+/// a user with two tabs is one member, apps don't see each other's members, and a
+/// worker killed outright has its members announced as gone.
+#[test]
+fn presence_channels_know_their_members_across_workers() {
+    let s = Server::start(
+        "pusher-presence",
+        &[("index.php", "<?php echo 'ok';")],
+        TWO_APPS,
+    );
+    const ADA: &str = r#"{"user_id":1,"user_info":{"name":"Ada"}}"#;
+    const BO: &str = r#"{"user_id":"2","user_info":{"name":"Bo"}}"#;
+    const CY: &str = r#"{"user_id":3}"#;
+
+    let (mut ada, ada_id) = Ws::pusher(s.port, "shop-key");
+    let reply = presence_subscribe(&mut ada, &ada_id, "shop-secret", "presence-room", ADA);
+    let (event, data) = pusher_data(&reply);
+    assert_eq!(event, "pusher_internal:subscription_succeeded", "{reply}");
+    assert_eq!(
+        data,
+        serde_json::json!({"presence": {"count": 1, "ids": ["1"], "hash": {"1": {"name": "Ada"}}}})
+    );
+
+    let (mut bo, bo_id) = Ws::pusher(s.port, "shop-key");
+    let (_, data) = pusher_data(&presence_subscribe(
+        &mut bo,
+        &bo_id,
+        "shop-secret",
+        "presence-room",
+        BO,
+    ));
+    assert_eq!(data["presence"]["count"], 2);
+    assert_eq!(data["presence"]["ids"], serde_json::json!(["1", "2"]));
+    let (event, data) = pusher_data(&ada.recv(Duration::from_secs(3)).expect("member_added"));
+    assert_eq!(event, "pusher_internal:member_added");
+    assert_eq!(
+        data,
+        serde_json::json!({"user_id": "2", "user_info": {"name": "Bo"}})
+    );
+    assert_eq!(
+        bo.recv(Duration::from_millis(500)),
+        None,
+        "not told about itself"
+    );
+
+    // The other app's channel of the same name: its own members only.
+    let (mut blog, blog_id) = Ws::pusher(s.port, "blog-key");
+    let (_, data) = pusher_data(&presence_subscribe(
+        &mut blog,
+        &blog_id,
+        "blog-secret",
+        "presence-room",
+        CY,
+    ));
+    assert_eq!(data["presence"]["ids"], serde_json::json!(["3"]));
+    assert_eq!(
+        ada.recv(Duration::from_millis(500)),
+        None,
+        "another app's member"
+    );
+
+    // A forged channel_data — someone else's user_id under Ada's signature — is refused.
+    let (mut eve, eve_id) = Ws::pusher(s.port, "shop-key");
+    let forged = serde_json::json!({
+        "event": "pusher:subscribe",
+        "data": {"channel": "presence-room", "auth": "shop-key:00", "channel_data": BO},
+    });
+    eve.send(&forged.to_string());
+    let reply = eve.recv(Duration::from_secs(3)).unwrap();
+    assert!(reply.contains("subscription_error"), "{reply}");
+    let _ = eve_id;
+
+    // Ada in a second tab: still one member, so nobody is told.
+    let (mut ada2, ada2_id) = Ws::pusher(s.port, "shop-key");
+    let (_, data) = pusher_data(&presence_subscribe(
+        &mut ada2,
+        &ada2_id,
+        "shop-secret",
+        "presence-room",
+        ADA,
+    ));
+    assert_eq!(data["presence"]["count"], 2);
+    assert_eq!(
+        bo.recv(Duration::from_millis(500)),
+        None,
+        "a second tab is no news"
+    );
+    // One tab closed: still there.
+    ada2.send(r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#);
+    assert_eq!(
+        bo.recv(Duration::from_millis(500)),
+        None,
+        "one tab left is no news"
+    );
+    // The last one closed: gone.
+    drop(ada);
+    let (event, data) = pusher_data(&bo.recv(Duration::from_secs(3)).expect("member_removed"));
+    assert_eq!(event, "pusher_internal:member_removed");
+    assert_eq!(data, serde_json::json!({"user_id": "1"}));
+
+    // A worker killed outright says no goodbyes; the master's sweep does.
+    let bo_worker: i32 = bo_id.split('.').next().unwrap().parse().unwrap();
+    let (mut cy, cy_id) = loop {
+        let (ws, id) = Ws::pusher(s.port, "shop-key");
+        if !id.starts_with(&format!("{bo_worker}.")) {
+            break (ws, id);
+        }
+    };
+    let (_, data) = pusher_data(&presence_subscribe(
+        &mut cy,
+        &cy_id,
+        "shop-secret",
+        "presence-room",
+        CY,
+    ));
+    assert_eq!(data["presence"]["ids"], serde_json::json!(["2", "3"]));
+    unsafe { libc::kill(bo_worker, libc::SIGKILL) };
+    let (event, data) = pusher_data(&cy.recv(Duration::from_secs(6)).expect("Bo's departure"));
+    assert_eq!(
+        event,
+        "pusher_internal:member_removed",
+        "{}",
+        s.log_contents()
+    );
+    assert_eq!(data, serde_json::json!({"user_id": "2"}));
+}
+
 /// Two applications on one Askr, and Laravel's `toOthers()`: an event reaches the
 /// subscribers of its own app's channel — in every worker — and not the socket that
 /// caused it, nor the same channel name in the other app.

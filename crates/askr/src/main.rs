@@ -32,6 +32,7 @@ mod oracle;
 #[cfg(feature = "otel")]
 mod otel;
 mod php;
+mod presence;
 mod pusher;
 mod queue;
 mod ratelimit;
@@ -890,6 +891,9 @@ fn main() -> anyhow::Result<()> {
             }
             if broadcast || config.pusher {
                 broadcast::init(); // the Pusher endpoints ride the broadcast ring
+            }
+            if config.pusher {
+                presence::init(); // who is in each presence channel, for every worker
             }
             if !config.ratelimits.is_empty() {
                 // One shared bucket table: a limit must hold across the whole fleet,
