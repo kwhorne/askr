@@ -18,7 +18,7 @@
 //! lists only the members connected to it.
 
 use std::ptr;
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 pub const MAX_USER_ID: usize = 128;
 pub const MAX_USER_INFO: usize = 1024;
@@ -48,8 +48,8 @@ struct Slot {
 
 #[repr(C)]
 struct Table {
-    /// The pid holding the lock; 0: free.
-    lock: AtomicI32,
+    /// The pid holding the lock; 0: free. See `shmlock`.
+    lock: AtomicU32,
     /// Counts every change, under the lock. A member event carries the number of its
     /// change, and a subscriber skips those its snapshot already holds — else a user who
     /// was there all along could be announced as joining, from an event still on its way.
@@ -233,44 +233,23 @@ fn gone(pid: i32) -> bool {
     r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-/// The process-shared lock. Held for a scan of the table, never across an await or I/O.
-/// A holder that died with it is noticed and the lock taken over.
+/// The process-shared lock, as the cache and the queue hold theirs (`shmlock`): taken
+/// over from a holder that died, and from one stuck far longer than any scan of this
+/// table takes. Held for a scan, never across an await or I/O.
 struct Lock(*mut Table);
 
 impl Lock {
     fn take(t: *mut Table) -> Lock {
-        let me = std::process::id() as i32;
         // SAFETY: `t` is mapped; the lock word is an atomic.
-        let word = unsafe { &(*t).lock };
-        let mut spins: u32 = 0;
-        loop {
-            match word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return Lock(t),
-                Err(holder) => {
-                    spins = spins.wrapping_add(1);
-                    if spins % 256 == 0 {
-                        if holder != me && gone(holder) {
-                            let _ = word.compare_exchange(
-                                holder,
-                                0,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            );
-                        }
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                }
-            }
-        }
+        crate::shmlock::acquire(unsafe { &(*t).lock });
+        Lock(t)
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
         // SAFETY: as in `take`.
-        unsafe { (*self.0).lock.store(0, Ordering::Release) };
+        crate::shmlock::release(unsafe { &(*self.0).lock });
     }
 }
 
@@ -606,11 +585,11 @@ mod tests {
     fn the_lock_is_taken_over_from_a_holder_that_died() {
         let t = local();
         // A pid that is not running: far above any pid_max.
-        unsafe { (*t).lock.store(i32::MAX - 1, Ordering::SeqCst) };
+        unsafe { (*t).lock.store(i32::MAX as u32 - 1, Ordering::SeqCst) };
         let held = Lock::take(t);
         assert_eq!(
             unsafe { (*t).lock.load(Ordering::SeqCst) },
-            std::process::id() as i32
+            std::process::id()
         );
         drop(held);
         assert_eq!(unsafe { (*t).lock.load(Ordering::SeqCst) }, 0);
