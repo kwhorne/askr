@@ -21,6 +21,13 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   `sandbox_required` keeps it from starting on a kernel that can't enforce that.
   `/api/status` reports what each application got under `apps[].sandbox`. See
   [docs/SANDBOX.md](docs/SANDBOX.md#applications-askr-runs).
+- **`sandbox_hide`**, for the workers (`[server]`, `--sandbox-hide`) and for applications
+  Askr runs: paths that may not be read, e.g. `["/home", "/root", "/var/www"]`, and with
+  them every other process's `/proc` entry, environment included. Everything else stays
+  readable — Askr grants the complement, since Landlock only allows — and so does what
+  the process needs under a hidden path: its application, its write paths and where its
+  top-level links (`.env`, `storage`) lead. See
+  [docs/SANDBOX.md](docs/SANDBOX.md#hide-what-the-application-has-no-business-reading).
 
 ### Security
 

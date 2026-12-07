@@ -4503,6 +4503,13 @@ def try_write(rel):
         return b"wrote"
     except OSError as e:
         return f"denied {e.errno}".encode()
+def try_read(path):
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+        return b"read"
+    except OSError as e:
+        return f"denied {e.errno}".encode()
 def try_connect(port):
     import socket
     try:
@@ -4515,6 +4522,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/try-write/"):
             status, body = 200, try_write(self.path[len("/try-write/"):])
+        elif self.path.startswith("/try-read/"):
+            status, body = 200, try_read("/" + self.path[len("/try-read/"):])
         elif self.path.startswith("/try-connect/"):
             status, body = 200, try_connect(int(self.path[len("/try-connect/"):]))
         else:
@@ -5032,6 +5041,13 @@ fn an_app_askr_runs_writes_and_connects_only_where_its_sandbox_allows() {
     let rel = fake_release(&app, "1", &[]);
     std::fs::create_dir_all(rel.join("storage")).unwrap();
     point_current(&app, "1");
+    // Beside the application, under the hidden directory: what it must not read. And
+    // a shared .env the release links to, as deploy tools do: what it must.
+    std::fs::create_dir_all(dir.join("secret")).unwrap();
+    std::fs::write(dir.join("secret/key.txt"), "s3cret").unwrap();
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    std::fs::write(dir.join("shared/env"), "APP_ENV=production\n").unwrap();
+    std::os::unix::fs::symlink(dir.join("shared/env"), rel.join(".env")).unwrap();
     // Something to connect to that the sandbox allows, and one it does not.
     let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
     let denied = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5052,12 +5068,14 @@ workers = "1"
 command = "fake-app"
 sandbox_write = ["storage"]
 sandbox_connect = [{ALLOWED}]
+sandbox_hide = ["{HIDE}"]
 env = { FAKE_LOG = "{ROOT}/current/storage/fake.log" }
 
 [admin]
 listen = "127.0.0.1:{ADMIN}"
 "#
-        .replace("{ALLOWED}", &allowed_port.to_string()),
+        .replace("{ALLOWED}", &allowed_port.to_string())
+        .replace("{HIDE}", dir.to_str().unwrap()),
     );
     s.wait_admin();
     let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
@@ -5072,6 +5090,29 @@ listen = "127.0.0.1:{ADMIN}"
     assert_eq!(r.body, "denied 13", "EACCES outside sandbox_write");
     assert!(!rel.join("public/shell.php").exists());
 
+    // Reads: its own release and the .env it links to, yes; the hidden directory and
+    // another process's environment, no; its own /proc entry, yes.
+    let read = |p: &std::path::Path| get(s.port, &format!("/try-read{}", p.display())).body;
+    assert_eq!(read(&rel.join("version")), "read");
+    assert_eq!(
+        read(&rel.join(".env")),
+        "read",
+        "a link target in the release"
+    );
+    assert_eq!(read(&dir.join("secret/key.txt")), "denied 13");
+    let master_env = PathBuf::from(format!("/proc/{}/environ", s.pid()));
+    assert_eq!(
+        read(&master_env),
+        "denied 13",
+        "another process's environment"
+    );
+    assert_eq!(read(std::path::Path::new("/proc/self/status")), "read");
+    assert_eq!(
+        read(std::path::Path::new("/etc/hosts")),
+        "read",
+        "outside what is hidden"
+    );
+
     // Connections are restricted from Landlock ABI 4 on; an older kernel says so here.
     if sandbox["missing"].is_null() {
         assert_eq!(
@@ -5085,4 +5126,56 @@ listen = "127.0.0.1:{ADMIN}"
         );
     }
     drop((allowed, denied));
+}
+
+/// `sandbox_hide` for the PHP workers: the hidden directory and other processes'
+/// environments are unreadable, while the application, a shared `.env` it links to and
+/// the rest of the system are not. Linux with Landlock only.
+#[cfg(target_os = "linux")]
+#[test]
+fn hidden_paths_are_unreadable_to_php_and_the_application_still_runs() {
+    let dir = unique_dir("sandbox-hide");
+    std::fs::create_dir_all(dir.join("secret")).unwrap();
+    std::fs::write(dir.join("secret/key.txt"), "s3cret").unwrap();
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    std::fs::write(dir.join("shared/env"), "APP_ENV=production\n").unwrap();
+    std::os::unix::fs::symlink(dir.join("shared/env"), dir.join("app/.env")).unwrap();
+    let hide = dir.to_str().unwrap().to_string();
+    let s = Server::start_in(
+        dir.clone(),
+        &[(
+            "public/index.php",
+            "<?php $c = @file_get_contents($_GET['p'] ?? __FILE__); \
+             echo $c === false ? 'denied' : 'read';",
+        )],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/public"
+workers = "1"
+sandbox_hide = ["{HIDE}"]
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{HIDE}", &hide),
+    );
+    s.wait_admin();
+    let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    if status["sandbox"]["landlock"] == 0 {
+        eprintln!("skipped: this kernel has no Landlock");
+        return;
+    }
+    assert_eq!(status["sandbox"]["hidden"][0], hide.as_str());
+
+    let read = |p: &str| get(s.port, &format!("/?p={p}")).body;
+    assert_eq!(get(s.port, "/").body, "read", "its own front controller");
+    assert_eq!(
+        read(&format!("{hide}/app/.env")),
+        "read",
+        "a link target in the app"
+    );
+    assert_eq!(read(&format!("{hide}/secret/key.txt")), "denied");
+    assert_eq!(read(&format!("/proc/{}/environ", s.pid())), "denied");
+    assert_eq!(read("/proc/self/status"), "read");
+    assert_eq!(read("/etc/hosts"), "read");
 }

@@ -35,6 +35,8 @@ pub struct Info {
     /// region at request time; the status document reports both, side by side.
     pub sandbox: bool,
     pub sandbox_required: bool,
+    /// `sandbox_hide`, as configured.
+    pub sandbox_hide: Vec<String>,
     /// `output_guard`, as configured. What it guards and withheld comes from the metrics.
     pub output_guard: bool,
 }
@@ -424,6 +426,7 @@ fn status_json(info: &Info) -> String {
         SandboxDoc {
             configured: info.sandbox,
             required: info.sandbox_required,
+            hidden: info.sandbox_hide.clone(),
             workers: w,
             seccomp: sc,
             landlock: ll,
@@ -679,6 +682,9 @@ struct WarningDoc {
 struct SandboxDoc {
     configured: bool,
     required: bool,
+    /// `sandbox_hide`: paths the workers can't read. Absent when nothing is hidden.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<String>,
     workers: u64,
     seccomp: u64,
     landlock: u64,
@@ -1261,6 +1267,7 @@ mod tests {
             record_dir: None,
             sandbox: false,
             sandbox_required: false,
+            sandbox_hide: Vec::new(),
             output_guard: false,
         };
         let doc: serde_json::Value =
@@ -1296,6 +1303,7 @@ mod tests {
             record_dir: None,
             sandbox: true,
             sandbox_required: false,
+            sandbox_hide: vec!["/home".into()],
             output_guard: true,
         };
         for (name, body) in [

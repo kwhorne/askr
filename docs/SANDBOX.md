@@ -48,6 +48,44 @@ that enforces a narrower ruleset and the worker logs a warning saying so. A kern
 with no Landlock at all is reported as not applied — under best-effort compatibility
 the call succeeds while enforcing nothing, which used to look like success.
 
+## Hide what the application has no business reading
+
+Landlock write rules stop an exploit from changing anything. `sandbox_hide` stops it from
+reading what it shouldn't: other users' home directories, SSH keys, the other
+applications on the machine, and the environment of every other process.
+
+```toml
+[server]
+sandbox_write = ["/var/www/app/storage", "/tmp"]
+sandbox_hide  = ["/home", "/root", "/srv", "/var/www"]
+```
+
+Or `--sandbox-hide /home --sandbox-hide /root …`.
+
+- **Everything else stays readable.** Hidden paths are a deny list, which Landlock
+  doesn't have, so Askr works out the complement: it grants every sibling of a hidden
+  path, and every sibling of its ancestors, up to `/`. PHP, its extensions, `/etc`,
+  `/usr` and the CA bundle keep working without anyone listing them. A symbolic link is
+  followed to where it leads, so a link into a hidden directory leads nowhere.
+- **Other processes are hidden with it.** `/proc/<pid>` of every other process —
+  including `/proc/<pid>/environ`, where their secrets are — is unreadable. The worker's
+  own `/proc/self` and the system-wide entries (`/proc/cpuinfo`, `/proc/meminfo`, …)
+  are not.
+- **What the workers need stays readable**, even under a hidden path: each docroot and
+  the directory above it, `[worker] app_base`, the worker script's directory, the TLS
+  certificate's and key's directories, Askr's own directory, the write paths, and where
+  the application directories' top-level symbolic links lead — a deploy's `.env` and
+  `storage` are usually links into `shared/`. Askr logs both lists at startup.
+- **A directory listing of an ancestor fails.** With `/var/www` hidden, `scandir('/var')`
+  is denied, because `/var` itself is not granted, only its other entries. Opening a
+  path under it works.
+- **Not between sites.** The workers serve every `[[site]]`, so every site's directory
+  is readable to all of them. Separate applications that must not read each other
+  belong in separate Askr instances.
+
+What is hidden is fixed when the worker starts. A directory created later beside a
+hidden one is not readable until the workers roll.
+
 ## Fail closed: `--sandbox-required`
 
 By default the sandbox is **advisory**. A kernel without Landlock, a container without
@@ -74,7 +112,7 @@ the sandbox cannot keep.
 `/api/status` reports the sandbox twice, side by side:
 
 ```json
-"sandbox": {"configured": true, "required": true, "workers": 8, "seccomp": 8, "landlock": 8, "landlock_abi": 1}
+"sandbox": {"configured": true, "required": true, "hidden": ["/home", "/root"], "workers": 8, "seccomp": 8, "landlock": 8, "landlock_abi": 1}
 ```
 
 `configured` and `required` are what you asked for. `workers`, `seccomp` and `landlock`
@@ -90,6 +128,7 @@ success. Alert on `seccomp < workers` or `landlock < workers`.
 sandbox = true
 sandbox_write = ["/var/www/app/storage", "/var/www/app/bootstrap/cache", "/tmp"]
 sandbox_required = false   # true = refuse to serve unhardened (needs sandbox_write)
+sandbox_hide = ["/home", "/root", "/srv"]
 ```
 
 ## Verified
@@ -108,6 +147,7 @@ An application Askr starts itself — a Laravel Rust binary under `[server.app]`
 command          = "app"
 sandbox_write    = ["storage", "/tmp"]    # relative to the build's directory
 sandbox_connect  = [443, 5432, 6379]      # TCP ports it may connect to (Linux 6.7+)
+sandbox_hide     = ["/home", "/root", "/var/www"]   # what it may not read
 sandbox_required = true                   # don't start it unless all of that is enforced
 ```
 
@@ -117,6 +157,12 @@ sandbox_required = true                   # don't start it unless all of that is
   so a release's `storage` symlink is followed to the shared directory it points at. An
   application that uses SQLite needs its database directory in the list, since SQLite
   writes its journal beside the file.
+- **Reads.** `sandbox_hide` works as it does for the workers: everything but the hidden
+  paths and other processes' `/proc` entries stays readable. The build's directory, the
+  binary's directory, the write paths and where the build's top-level links lead (its
+  `.env`) are readable even under a hidden path. The application reads its own
+  `/proc/self`, but a process it starts — `schedule:run` — reads only the one it
+  inherited, its parent's.
 - **Connections.** With `sandbox_connect`, it may open TCP connections only to those
   ports: typically 443 for the APIs it calls and the ports of its database and Redis.
   This is by port, not by address — Landlock has no address rules — so it narrows what a

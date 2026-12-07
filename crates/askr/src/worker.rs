@@ -42,6 +42,8 @@ pub fn run_worker(
     if config.sandbox {
         crate::sandbox::apply_or_refuse(&crate::sandbox::SandboxConfig {
             write_paths: config.sandbox_write.clone(),
+            hide: config.sandbox_hide.clone(),
+            reallow: crate::sandbox::worker_reallow(&config),
             required: config.sandbox_required,
         });
     }

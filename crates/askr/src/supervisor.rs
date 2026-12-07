@@ -552,6 +552,11 @@ pub(crate) fn supervise(
             record_dir: config.record_dir.clone(),
             sandbox: config.sandbox,
             sandbox_required: config.sandbox_required,
+            sandbox_hide: config
+                .sandbox_hide
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
             output_guard: config.output_guard.enabled,
         };
         crate::admin::spawn(addr, info);
@@ -1203,6 +1208,8 @@ pub(crate) fn cow_child_setup(cc: &CowCtx) {
     if cc.config.sandbox {
         crate::sandbox::apply_or_refuse(&crate::sandbox::SandboxConfig {
             write_paths: cc.config.sandbox_write.clone(),
+            hide: cc.config.sandbox_hide.clone(),
+            reallow: crate::sandbox::worker_reallow(&cc.config),
             required: cc.config.sandbox_required,
         });
     }

@@ -16,6 +16,14 @@ use std::path::PathBuf;
 pub struct SandboxConfig {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub write_paths: Vec<PathBuf>,
+    /// `sandbox_hide`: paths the worker may not read (see [`readable_except`]). Other
+    /// processes' `/proc` entries are hidden with them.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub hide: Vec<PathBuf>,
+    /// Readable even under a hidden path: what the worker itself needs (see
+    /// [`worker_reallow`]).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub reallow: Vec<PathBuf>,
     /// Refuse to serve unless the sandbox actually applied.
     ///
     /// Without this the sandbox is advisory: a kernel without Landlock, a container
@@ -63,7 +71,8 @@ pub fn shortfall(cfg: &SandboxConfig, report: &Report) -> Option<String> {
             "sandbox_write (no filesystem restriction was requested, so PHP can \
                       still write a file into the docroot)",
         );
-    } else if report.landlock_abi.is_none() {
+    }
+    if (!cfg.write_paths.is_empty() || !cfg.hide.is_empty()) && report.landlock_abi.is_none() {
         missing.push("landlock (the filesystem is not restricted)");
     }
     if missing.is_empty() {
@@ -120,15 +129,16 @@ fn attest(report: &Report) {
 #[cfg(target_os = "linux")]
 pub fn apply(cfg: &SandboxConfig) -> Report {
     let mut report = Report::default();
-    // Landlock is opt-in via write paths — a wrong allowlist would break the app,
-    // so we only restrict the filesystem when the operator lists writable dirs.
-    if !cfg.write_paths.is_empty() {
+    // Landlock is opt-in via write paths or hidden paths — a wrong allowlist would
+    // break the app, so we only restrict the filesystem when the operator asks.
+    if !cfg.write_paths.is_empty() || !cfg.hide.is_empty() {
         match landlock_restrict(cfg) {
             Ok(Enforced::Fully) => {
                 report.landlock_abi = Some(LANDLOCK_ABI);
                 tracing::info!(
                     abi = LANDLOCK_ABI,
                     writable = cfg.write_paths.len(),
+                    hidden = cfg.hide.len(),
                     "landlock: filesystem restricted"
                 )
             }
@@ -183,35 +193,50 @@ enum Enforced {
     Not,
 }
 
-/// Restrict the filesystem: read+execute everywhere (so PHP, its extensions and
-/// the app keep working), but write only under `write_paths`.
+/// Restrict the filesystem: read+execute everywhere but under `hide` (so PHP, its
+/// extensions and the app keep working), and write only under `write_paths`.
 #[cfg(target_os = "linux")]
 fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
     use landlock::{
-        Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
+        Access, AccessFs, CompatLevel, Compatible, PathFd, Ruleset, RulesetAttr,
         RulesetCreatedAttr, RulesetStatus, ABI,
     };
 
     let abi = ABI::V6;
+    let write = !cfg.write_paths.is_empty();
+    let read = !cfg.hide.is_empty();
+    let mut handled = landlock::BitFlags::<AccessFs>::empty();
+    if write {
+        handled |= AccessFs::from_all(abi);
+    }
+    if read {
+        handled |= AccessFs::from_read(abi);
+    }
     // Explicit, not defaulted: the caller reads `RulesetStatus` to tell "enforced"
     // from "the kernel has no Landlock and the call succeeded anyway", and that only
     // means something if best-effort is what was asked for.
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(AccessFs::from_all(abi))?
+        .handle_access(handled)?
         .create()?;
 
-    // Read/execute the whole filesystem.
-    ruleset = ruleset.add_rule(PathBeneath::new(
-        PathFd::new("/")?,
-        AccessFs::from_read(abi),
-    ))?;
+    let readable = AccessFs::from_read(abi) & handled;
+    if read {
+        for p in readable_paths(&cfg.hide, &cfg.reallow) {
+            ruleset = add_path(ruleset, &p, readable, abi)?;
+        }
+        // This process's own /proc entry, resolved here, in the process it is for.
+        if let Ok(fd) = PathFd::new("/proc/self") {
+            ruleset = ruleset.add_rule(landlock::PathBeneath::new(fd, readable))?;
+        }
+    } else if !readable.is_empty() {
+        // Read/execute the whole filesystem.
+        ruleset = ruleset.add_rule(landlock::PathBeneath::new(PathFd::new("/")?, readable))?;
+    }
 
     // Full access (incl. write) only under the allowlisted paths.
     for p in &cfg.write_paths {
-        if let Ok(fd) = PathFd::new(p) {
-            ruleset = ruleset.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))?;
-        }
+        ruleset = add_path(ruleset, p, AccessFs::from_all(abi) & handled, abi)?;
     }
 
     let status = ruleset.restrict_self()?;
@@ -220,6 +245,158 @@ fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
         RulesetStatus::PartiallyEnforced => Enforced::Partially,
         RulesetStatus::NotEnforced => Enforced::Not,
     })
+}
+
+/// Add `access` beneath `path`, narrowed to the rights a file can have when it is not a
+/// directory. A path that does not exist is skipped: nothing can be read or written there.
+#[cfg(target_os = "linux")]
+fn add_path(
+    ruleset: landlock::RulesetCreated,
+    path: &std::path::Path,
+    access: landlock::BitFlags<landlock::AccessFs>,
+    abi: landlock::ABI,
+) -> anyhow::Result<landlock::RulesetCreated> {
+    use landlock::{AccessFs, PathBeneath, PathFd, RulesetCreatedAttr};
+    let Ok(fd) = PathFd::new(path) else {
+        return Ok(ruleset);
+    };
+    let access = if path.is_dir() {
+        access
+    } else {
+        access & AccessFs::from_file(abi)
+    };
+    if access.is_empty() {
+        return Ok(ruleset);
+    }
+    Ok(ruleset.add_rule(PathBeneath::new(fd, access))?)
+}
+
+/// Everything readable when `hide` is: the complement of `hide` (with `/proc`, so other
+/// processes are hidden), `/proc`'s entries that are not processes, and `reallow`.
+#[cfg(target_os = "linux")]
+fn readable_paths(hide: &[PathBuf], reallow: &[PathBuf]) -> Vec<PathBuf> {
+    let mut hidden: Vec<PathBuf> = hide.to_vec();
+    hidden.push(PathBuf::from("/proc"));
+    let mut out = readable_except(std::path::Path::new("/"), &hidden);
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let numeric = name.to_string_lossy().bytes().all(|b| b.is_ascii_digit());
+            // `self` and `thread-self` are links to a process; the caller adds its own.
+            if !numeric && name != "self" && name != "thread-self" {
+                out.push(e.path());
+            }
+        }
+    }
+    out.extend(reallow.iter().cloned());
+    out
+}
+
+/// The paths to grant so that everything under `root` is readable except `hide`.
+///
+/// Landlock only allows, so hiding a path means allowing its siblings, and its
+/// ancestors' siblings, up to `root`. A symbolic link is followed to where it leads: a
+/// link into a hidden directory is not granted, and one that leads to an ancestor of a
+/// hidden path is left to the walk that reaches that directory itself — granting
+/// `/lib` whole, when it is a link to `/usr/lib`, would grant what is hidden under it.
+/// A hidden path that does not exist hides nothing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn readable_except(root: &std::path::Path, hide: &[PathBuf]) -> Vec<PathBuf> {
+    let hide: Vec<PathBuf> = hide.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let mut out = Vec::new();
+    if let Ok(root) = root.canonicalize() {
+        if !hide.iter().any(|h| root.starts_with(h)) {
+            walk_except(&root, &hide, &mut out);
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn walk_except(dir: &std::path::Path, hide: &[PathBuf], out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(real) = p.canonicalize() else {
+            continue;
+        };
+        if hide.iter().any(|h| real.starts_with(h)) {
+            continue; // hidden, or inside what is
+        }
+        if hide.iter().any(|h| h.starts_with(&real)) {
+            let link = e.file_type().is_ok_and(|t| t.is_symlink());
+            if !link {
+                walk_except(&real, hide, out);
+            }
+            continue;
+        }
+        out.push(p);
+    }
+}
+
+/// What a worker reads even under a hidden path: the applications it serves (each
+/// docroot and the directory above it, `ASKR_APP_BASE`), the worker script's directory,
+/// the TLS certificate's and key's directories (a renewal replaces the files), Askr's own
+/// directory (a release keeps libphp beside it), the write paths, and where the
+/// applications' top-level symbolic links lead — a deploy's `.env` and `storage` are
+/// usually links into a shared directory.
+pub fn worker_reallow(config: &crate::server::Config) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut app = |p: &std::path::Path| {
+        dirs.push(p.to_path_buf());
+        if let Some(parent) = p.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    };
+    app(&config.docroot);
+    for s in &config.sites {
+        app(&s.docroot);
+    }
+    if let Some(base) = std::env::var_os("ASKR_APP_BASE") {
+        dirs.push(PathBuf::from(base));
+    }
+    for f in [&config.worker_script, &config.tls_cert, &config.tls_key]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(parent) = f.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+    {
+        dirs.push(dir);
+    }
+    dirs.extend(config.sandbox_write.iter().cloned());
+    with_link_targets(dirs)
+}
+
+/// `dirs`, made absolute and deduplicated, with where each one's top-level symbolic
+/// links lead.
+pub fn with_link_targets(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let push = |p: PathBuf, out: &mut Vec<PathBuf>| {
+        if let Ok(real) = p.canonicalize() {
+            if !out.contains(&real) {
+                out.push(real);
+            }
+        }
+    };
+    for d in dirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                    push(e.path(), &mut out);
+                }
+            }
+        }
+        push(d, &mut out);
+    }
+    out
 }
 
 /// Block process creation and debugging syscalls (return EPERM so PHP's exec()
@@ -277,6 +454,10 @@ pub struct ChildSandbox {
     pub write: Vec<PathBuf>,
     /// The TCP ports it may connect to. Empty: connections are not restricted.
     pub connect: Vec<u16>,
+    /// Paths it may not read, with other processes' `/proc` entries (see
+    /// [`readable_except`]). Its build directory, its binary's directory, the write paths
+    /// and where the build's top-level links lead stay readable.
+    pub hide: Vec<PathBuf>,
     /// Do not start it unless all of the above is enforced.
     pub required: bool,
 }
@@ -297,7 +478,7 @@ pub struct ChildEnforcement {
 /// Judge `sb` against a kernel whose Landlock ABI is `kernel_abi` (0: none). Pure, so the
 /// policy is tested everywhere, not only where Landlock exists.
 pub fn child_enforcement(sb: &ChildSandbox, kernel_abi: u8) -> ChildEnforcement {
-    let fs = !sb.write.is_empty();
+    let fs = !sb.write.is_empty() || !sb.hide.is_empty();
     let net = !sb.connect.is_empty();
     let net_ok = kernel_abi >= 4;
     let mut missing: Vec<&str> = Vec::new();
@@ -354,6 +535,7 @@ pub fn kernel_abi() -> u8 {
 pub fn prepare_child(
     sb: &ChildSandbox,
     dir: &std::path::Path,
+    command: &std::path::Path,
 ) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
     use landlock::{
         Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
@@ -361,19 +543,33 @@ pub fn prepare_child(
     };
 
     let abi = ABI::V6;
+    let (write, read) = (!sb.write.is_empty(), !sb.hide.is_empty());
     let mut ruleset = Ruleset::default().set_compatibility(CompatLevel::BestEffort);
-    if !sb.write.is_empty() {
+    if write {
         ruleset = ruleset.handle_access(AccessFs::from_all(abi))?;
+    } else if read {
+        ruleset = ruleset.handle_access(AccessFs::from_read(abi))?;
     }
     if !sb.connect.is_empty() {
         ruleset = ruleset.handle_access(AccessNet::ConnectTcp)?;
     }
     let mut created = ruleset.create()?;
-    if !sb.write.is_empty() {
-        created = created.add_rule(PathBeneath::new(
-            PathFd::new("/")?,
-            AccessFs::from_read(abi),
-        ))?;
+    let readable = AccessFs::from_read(abi);
+    if read {
+        let mut keep = vec![dir.to_path_buf()];
+        if let Some(bin_dir) = dir.join(command).parent() {
+            keep.push(bin_dir.to_path_buf());
+        }
+        keep.extend(sb.write.iter().map(|p| dir.join(p)));
+        // Its own /proc entry is added by the child, which is the only process that can
+        // name it: see `enter_child`.
+        for p in readable_paths(&sb.hide, &with_link_targets(keep)) {
+            created = add_path(created, &p, readable, abi)?;
+        }
+    } else if write {
+        created = created.add_rule(PathBeneath::new(PathFd::new("/")?, readable))?;
+    }
+    if write {
         // `/dev/null` always: it is where a process sends what it does not want, and a
         // child started with its output discarded opens it for writing.
         let paths = sb
@@ -382,21 +578,14 @@ pub fn prepare_child(
             .map(|p| dir.join(p))
             .chain(std::iter::once(PathBuf::from("/dev/null")));
         for p in paths {
-            match PathFd::new(&p) {
-                Ok(fd) => {
-                    let access = if p.is_dir() {
-                        AccessFs::from_all(abi)
-                    } else {
-                        AccessFs::from_all(abi) & AccessFs::from_file(abi)
-                    };
-                    created = created.add_rule(PathBeneath::new(fd, access))?;
-                }
-                Err(_) => tracing::warn!(
+            if !p.exists() {
+                tracing::warn!(
                     path = %p.display(),
                     "app sandbox: a sandbox_write path does not exist, so nothing can be \
                      written there"
-                ),
+                );
             }
+            created = add_path(created, &p, AccessFs::from_all(abi), abi)?;
         }
     }
     for port in &sb.connect {
@@ -409,16 +598,55 @@ pub fn prepare_child(
 pub fn prepare_child(
     _sb: &ChildSandbox,
     _dir: &std::path::Path,
+    _command: &std::path::Path,
 ) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
     Ok(None)
 }
 
 /// Enter a ruleset from [`prepare_child`]. Runs in the child between fork and exec, so it
-/// makes two system calls and nothing else: no allocation, no lock.
+/// makes system calls and nothing else: no allocation, no lock.
+///
+/// With `own_proc`, it first lets the process read its own `/proc` entry: only the child
+/// can name it, as `/proc/self`. The ruleset is this child's alone — the parent builds
+/// one per process — so adding to it here changes no other process's.
 #[cfg(target_os = "linux")]
-pub fn enter_child(fd: std::os::fd::RawFd) -> std::io::Result<()> {
-    // SAFETY: both are plain system calls on values owned by this process.
+pub fn enter_child(fd: std::os::fd::RawFd, own_proc: bool) -> std::io::Result<()> {
+    // The kernel's `struct landlock_path_beneath_attr`, which is packed.
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+    const LANDLOCK_RULE_PATH_BENEATH: libc::c_int = 1;
+    // Execute | ReadFile | ReadDir: the read rights, which every Landlock ABI has.
+    const READ: u64 = 1 | 4 | 8;
+    // SAFETY: plain system calls on values owned by this process; the path is a
+    // NUL-terminated literal and the attribute lives on this stack frame.
     unsafe {
+        if own_proc {
+            let proc_fd = libc::open(
+                c"/proc/self".as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY,
+            );
+            if proc_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let attr = PathBeneathAttr {
+                allowed_access: READ,
+                parent_fd: proc_fd,
+            };
+            let r = libc::syscall(
+                libc::SYS_landlock_add_rule,
+                fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &attr as *const PathBeneathAttr,
+                0u32,
+            );
+            libc::close(proc_fd);
+            if r != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
         // Landlock requires it of an unprivileged process; it also keeps a setuid binary
         // from gaining what the sandbox takes away.
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -442,6 +670,7 @@ mod tests {
         let full = SandboxConfig {
             write_paths: vec![PathBuf::from("/var/www/app/storage")],
             required: true,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -498,6 +727,7 @@ mod tests {
         let no_paths = SandboxConfig {
             write_paths: vec![],
             required: true,
+            ..Default::default()
         };
         let missing = shortfall(
             &no_paths,
@@ -515,8 +745,48 @@ mod tests {
         ChildSandbox {
             write: write.iter().map(PathBuf::from).collect(),
             connect: connect.to_vec(),
+            hide: Vec::new(),
             required: true,
         }
+    }
+
+    #[test]
+    fn hiding_a_path_grants_everything_around_it() {
+        let root = std::env::temp_dir().join(format!("askr-hide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in [
+            "usr/lib/secret",
+            "usr/lib/ok",
+            "usr/bin",
+            "home/alice",
+            "etc",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("etc/hosts"), "").unwrap();
+        // A link to an ancestor of a hidden path, as merged-/usr systems have `/lib`.
+        std::os::unix::fs::symlink(root.join("usr/lib"), root.join("lib")).unwrap();
+        // A link into a hidden directory.
+        std::os::unix::fs::symlink(root.join("home/alice"), root.join("data")).unwrap();
+        let real = root.canonicalize().unwrap();
+
+        let got = readable_except(&root, &[root.join("usr/lib/secret"), root.join("home")]);
+        let mut names: Vec<String> = got
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&real)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["etc", "usr/bin", "usr/lib/ok"], "{got:?}");
+
+        // A hidden path that doesn't exist hides nothing.
+        let got = readable_except(&root, &[root.join("nope")]);
+        assert_eq!(got.len(), 5, "{got:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

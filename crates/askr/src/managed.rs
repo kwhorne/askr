@@ -850,6 +850,7 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
     {
         use std::os::fd::AsRawFd;
         let fd = ruleset.as_ref().map_or(-1, |f| f.as_raw_fd());
+        let own_proc = app.sandbox.as_ref().is_some_and(|s| !s.hide.is_empty());
         // SAFETY: prctl and the two calls in `enter_child` are async-signal-safe. If the
         // master dies without its shutdown path (SIGKILL, OOM), the application is told to
         // stop instead of holding its port forever.
@@ -857,7 +858,7 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
             c.pre_exec(move || {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 if fd >= 0 {
-                    crate::sandbox::enter_child(fd)?;
+                    crate::sandbox::enter_child(fd, own_proc)?;
                 }
                 Ok(())
             });
@@ -889,7 +890,7 @@ fn child_ruleset(app: &App, dir: &Path) -> std::io::Result<Option<std::os::fd::O
     if e.level == "none" {
         return Ok(None);
     }
-    crate::sandbox::prepare_child(sb, dir)
+    crate::sandbox::prepare_child(sb, dir, &app.command)
         .map_err(|e| std::io::Error::other(format!("app sandbox: {e}")))
 }
 

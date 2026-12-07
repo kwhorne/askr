@@ -347,6 +347,12 @@ enum Command {
         #[arg(long)]
         sandbox_required: bool,
 
+        /// Landlock: the workers may not read under this path (repeatable, e.g. /home,
+        /// /root). Other processes' /proc entries are hidden too; the application, its
+        /// write paths and Askr's own files stay readable. Implies --sandbox.
+        #[arg(long)]
+        sandbox_hide: Vec<PathBuf>,
+
         /// Withhold any response that contains one of the application's secrets
         /// (APP_KEY, *_PASSWORD, *_SECRET, … from the environment and .env) or the
         /// canary Askr plants in the environment. See docs/OUTPUT-GUARD.md.
@@ -585,6 +591,7 @@ fn main() -> anyhow::Result<()> {
             sandbox,
             sandbox_write,
             sandbox_required,
+            sandbox_hide,
             output_guard,
             pusher,
             pusher_secret,
@@ -680,6 +687,7 @@ fn main() -> anyhow::Result<()> {
                         sandbox,
                         sandbox_required,
                         sandbox_write,
+                        sandbox_hide,
                         output_guard,
                         // Config-file only.
                         output_guard_env: Vec::new(),
@@ -796,6 +804,20 @@ fn main() -> anyhow::Result<()> {
             // runs inherits the canary from here.
             guard::plant_canary(&r.config.output_guard);
             guard::describe(&r.config.output_guard, &guard::env_dirs(&r.config));
+            if !r.config.sandbox_hide.is_empty() {
+                let list = |v: &[PathBuf]| {
+                    v.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                tracing::info!(
+                    hidden = %list(&r.config.sandbox_hide),
+                    still_readable = %list(&sandbox::worker_reallow(&r.config)),
+                    "sandbox: the workers can't read the hidden paths or other processes' \
+                     /proc entries; what they need stays readable"
+                );
+            }
             CANARY_ENABLED.store(r.canary_reload, Ordering::SeqCst);
             CANARY_WINDOW.store(r.canary_window, Ordering::SeqCst);
             CANARY_MIN_REQUESTS.store(r.canary_min_requests, Ordering::SeqCst);
