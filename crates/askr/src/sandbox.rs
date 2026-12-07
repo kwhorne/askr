@@ -173,7 +173,6 @@ pub fn apply(_cfg: &SandboxConfig) -> Report {
 /// as fully as each kernel can, and the gap reported. V6 adds nothing to filesystem
 /// rights over V5 (ioctl), V4 (network), V3 (truncate), V2 (re-parenting) — all of
 /// which were missing while this was pinned to V1.
-#[cfg(target_os = "linux")]
 const LANDLOCK_ABI: u8 = 6;
 
 /// How much of the requested ruleset the kernel took.
@@ -261,6 +260,177 @@ fn seccomp_no_exec() -> anyhow::Result<()> {
     Ok(())
 }
 
+// --- processes Askr starts --------------------------------------------------------------
+
+/// A Landlock sandbox for a binary Askr starts itself (`[server.app]`, `[site.app]`; see
+/// `crate::managed`). The parent builds the ruleset; the child enters it between fork and
+/// exec, so the application runs restricted from its first instruction. Landlock is
+/// inherited across `exec` and by every process the application starts, so the
+/// `schedule:run` children of `schedule:work` are covered without asking them.
+///
+/// There is no seccomp half, unlike the workers' sandbox: the application starts
+/// processes of its own by design.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildSandbox {
+    /// Where it may write. A relative path is taken from the build's directory, so a
+    /// deploy's `storage` symlink is followed to the shared directory it points at.
+    pub write: Vec<PathBuf>,
+    /// The TCP ports it may connect to. Empty: connections are not restricted.
+    pub connect: Vec<u16>,
+    /// Do not start it unless all of the above is enforced.
+    pub required: bool,
+}
+
+/// How much of a [`ChildSandbox`] a kernel enforces.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChildEnforcement {
+    /// `full`, `partial` (an older Landlock: enforced, but with fewer rights or without
+    /// the network part) or `none`.
+    pub level: &'static str,
+    /// The kernel's Landlock ABI; 0 when it has none.
+    pub kernel_abi: u8,
+    /// What was asked for and is not enforced. With `required`, nothing is started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+}
+
+/// Judge `sb` against a kernel whose Landlock ABI is `kernel_abi` (0: none). Pure, so the
+/// policy is tested everywhere, not only where Landlock exists.
+pub fn child_enforcement(sb: &ChildSandbox, kernel_abi: u8) -> ChildEnforcement {
+    let fs = !sb.write.is_empty();
+    let net = !sb.connect.is_empty();
+    let net_ok = kernel_abi >= 4;
+    let mut missing: Vec<&str> = Vec::new();
+    if kernel_abi == 0 {
+        missing.push("landlock (this kernel has none, so nothing is restricted)");
+    } else if net && !net_ok {
+        missing
+            .push("sandbox_connect (restricting TCP connections needs Landlock ABI 4, Linux 6.7)");
+    }
+    let level = if kernel_abi == 0 || (!fs && !net_ok) {
+        "none"
+    } else if !missing.is_empty() || kernel_abi < LANDLOCK_ABI {
+        "partial"
+    } else {
+        "full"
+    };
+    ChildEnforcement {
+        level,
+        kernel_abi,
+        missing: (!missing.is_empty()).then(|| missing.join("; ")),
+    }
+}
+
+/// The running kernel's Landlock ABI, 0 when it has none.
+#[cfg(target_os = "linux")]
+pub fn kernel_abi() -> u8 {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    // SAFETY: the documented version query — no attribute, size 0 — allocates nothing and
+    // returns the ABI or -1.
+    let v = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if v < 0 {
+        0
+    } else {
+        v.min(255) as u8
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn kernel_abi() -> u8 {
+    0
+}
+
+/// Build the ruleset for one process of an application in `dir`. `None` when this kernel
+/// enforces none of it. The descriptor is close-on-exec: the child enters the ruleset
+/// with [`enter_child`] and the application never sees it.
+#[cfg(target_os = "linux")]
+pub fn prepare_child(
+    sb: &ChildSandbox,
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
+    use landlock::{
+        Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd,
+        Ruleset, RulesetAttr, RulesetCreatedAttr, ABI,
+    };
+
+    let abi = ABI::V6;
+    let mut ruleset = Ruleset::default().set_compatibility(CompatLevel::BestEffort);
+    if !sb.write.is_empty() {
+        ruleset = ruleset.handle_access(AccessFs::from_all(abi))?;
+    }
+    if !sb.connect.is_empty() {
+        ruleset = ruleset.handle_access(AccessNet::ConnectTcp)?;
+    }
+    let mut created = ruleset.create()?;
+    if !sb.write.is_empty() {
+        created = created.add_rule(PathBeneath::new(
+            PathFd::new("/")?,
+            AccessFs::from_read(abi),
+        ))?;
+        // `/dev/null` always: it is where a process sends what it does not want, and a
+        // child started with its output discarded opens it for writing.
+        let paths = sb
+            .write
+            .iter()
+            .map(|p| dir.join(p))
+            .chain(std::iter::once(PathBuf::from("/dev/null")));
+        for p in paths {
+            match PathFd::new(&p) {
+                Ok(fd) => {
+                    let access = if p.is_dir() {
+                        AccessFs::from_all(abi)
+                    } else {
+                        AccessFs::from_all(abi) & AccessFs::from_file(abi)
+                    };
+                    created = created.add_rule(PathBeneath::new(fd, access))?;
+                }
+                Err(_) => tracing::warn!(
+                    path = %p.display(),
+                    "app sandbox: a sandbox_write path does not exist, so nothing can be \
+                     written there"
+                ),
+            }
+        }
+    }
+    for port in &sb.connect {
+        created = created.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
+    }
+    Ok(created.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prepare_child(
+    _sb: &ChildSandbox,
+    _dir: &std::path::Path,
+) -> anyhow::Result<Option<std::os::fd::OwnedFd>> {
+    Ok(None)
+}
+
+/// Enter a ruleset from [`prepare_child`]. Runs in the child between fork and exec, so it
+/// makes two system calls and nothing else: no allocation, no lock.
+#[cfg(target_os = "linux")]
+pub fn enter_child(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: both are plain system calls on values owned by this process.
+    unsafe {
+        // Landlock requires it of an unprivileged process; it also keeps a setuid binary
+        // from gaining what the sandbox takes away.
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +509,38 @@ mod tests {
         )
         .expect("a required sandbox with no write paths is not a sandbox");
         assert!(missing.contains("sandbox_write"), "got {missing}");
+    }
+
+    fn child(write: &[&str], connect: &[u16]) -> ChildSandbox {
+        ChildSandbox {
+            write: write.iter().map(PathBuf::from).collect(),
+            connect: connect.to_vec(),
+            required: true,
+        }
+    }
+
+    #[test]
+    fn an_app_sandbox_says_what_an_older_kernel_leaves_out() {
+        let both = child(&["storage"], &[443, 5432]);
+        let e = child_enforcement(&both, 6);
+        assert_eq!((e.level, e.missing), ("full", None));
+
+        // Linux 6.1: files restricted, connections not. Enforced, but not what was asked.
+        let e = child_enforcement(&both, 3);
+        assert_eq!(e.level, "partial");
+        assert!(e.missing.unwrap().contains("sandbox_connect"));
+
+        // Only connections asked for, on a kernel that cannot restrict them: nothing.
+        let e = child_enforcement(&child(&[], &[443]), 3);
+        assert_eq!(e.level, "none");
+        assert!(e.missing.is_some());
+
+        // Files only, on an older Landlock: narrower rights, nothing asked for missing.
+        let e = child_enforcement(&child(&["storage"], &[]), 2);
+        assert_eq!((e.level, e.missing), ("partial", None));
+
+        let e = child_enforcement(&both, 0);
+        assert_eq!(e.level, "none");
+        assert!(e.missing.unwrap().contains("landlock"));
     }
 }

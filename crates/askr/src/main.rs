@@ -20,6 +20,7 @@ mod doctor;
 mod esi;
 mod explain;
 mod ffi;
+mod guard;
 #[cfg(feature = "http3")]
 mod http3;
 mod managed;
@@ -346,6 +347,12 @@ enum Command {
         #[arg(long)]
         sandbox_required: bool,
 
+        /// Withhold any response that contains one of the application's secrets
+        /// (APP_KEY, *_PASSWORD, *_SECRET, … from the environment and .env) or the
+        /// canary Askr plants in the environment. See docs/OUTPUT-GUARD.md.
+        #[arg(long)]
+        output_guard: bool,
+
         /// Enable a Pusher-compatible WebSocket endpoint (/app/{key}) and HTTP
         /// trigger (/apps/{id}/events) — a drop-in Reverb for Laravel Echo.
         /// Auto-enables broadcasting.
@@ -578,6 +585,7 @@ fn main() -> anyhow::Result<()> {
             sandbox,
             sandbox_write,
             sandbox_required,
+            output_guard,
             pusher,
             pusher_secret,
             access_log,
@@ -672,7 +680,11 @@ fn main() -> anyhow::Result<()> {
                         sandbox,
                         sandbox_required,
                         sandbox_write,
+                        output_guard,
                         // Config-file only.
+                        output_guard_env: Vec::new(),
+                        output_guard_patterns: false,
+                        output_guard_canary: None,
                         trusted_proxies: Vec::new(),
                         upstream: None,
                         upstream_timeout: None,
@@ -780,6 +792,10 @@ fn main() -> anyhow::Result<()> {
                 // Exported for the worker script; children inherit it across fork.
                 std::env::set_var("ASKR_APP_BASE", base);
             }
+            // Before anything forks or starts: every worker and every application Askr
+            // runs inherits the canary from here.
+            guard::plant_canary(&r.config.output_guard);
+            guard::describe(&r.config.output_guard, &guard::env_dirs(&r.config));
             CANARY_ENABLED.store(r.canary_reload, Ordering::SeqCst);
             CANARY_WINDOW.store(r.canary_window, Ordering::SeqCst);
             CANARY_MIN_REQUESTS.store(r.canary_min_requests, Ordering::SeqCst);

@@ -156,6 +156,8 @@ pub struct Config {
     /// Directories the sandbox may write to (enables the Landlock filesystem
     /// restriction; empty = seccomp only).
     pub sandbox_write: Vec<PathBuf>,
+    /// `output_guard*`: withhold responses that carry a secret (see `crate::guard`).
+    pub output_guard: crate::guard::Settings,
     /// Traffic shadowing: mirror sampled safe requests to this upstream URL for
     /// deploy validation (None = off).
     pub shadow_to: Option<String>,
@@ -411,6 +413,7 @@ pub async fn run(
     draining: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let pusher_enabled = config.pusher;
+    crate::guard::init(&config.output_guard, &crate::guard::env_dirs(&config));
     let access = open_access_log(config.access_log.as_deref());
     let traffic = open_access_log(config.traffic_log.as_deref());
     let shadow = config
@@ -1324,6 +1327,7 @@ where
         dur: std::time::Duration::from_micros(php_us),
     });
 
+    let mut esi_withheld = false;
     #[allow(unused_mut)]
     let mut response = match php_result {
         // Streaming response: PHP flush()ed mid-request (SSE, large export). Serve
@@ -1332,7 +1336,17 @@ where
             status,
             headers,
             body,
-        }) => stream_response(status, headers, body),
+        }) => stream_response(status, headers, body, (&host, parts.uri.path())),
+        // Before the cache, the shadow and everything else sees it: a withheld response
+        // is stored nowhere and compared with nothing.
+        Ok(Reply::Buffered(resp))
+            if crate::guard::get().is_some_and(|g| {
+                guard_hit(g, &resp.headers, &resp.body, &host, parts.uri.path())
+            }) =>
+        {
+            drop(resp);
+            withheld()
+        }
         Ok(Reply::Buffered(resp)) => {
             // Cache store: the app opts in per-response with an `Askr-Cache`
             // header (which we consume, never forwarding it to the client).
@@ -1418,6 +1432,10 @@ where
                 let mut resp = resp;
                 resp.body =
                     esi_expand(&rt, &host, docroot, front_controller, peer, resp.body).await;
+                // The fragments are PHP's output too, assembled after the scan above.
+                esi_withheld = crate::guard::get().is_some_and(|g| {
+                    guard_hit(g, &resp.headers, &resp.body, &host, parts.uri.path())
+                });
                 resp
             } else {
                 resp
@@ -1442,6 +1460,10 @@ where
             text(StatusCode::BAD_GATEWAY, &format!("askr: {e}"))
         }
     };
+
+    if esi_withheld {
+        response = withheld();
+    }
 
     // stale-if-error (+ saint mode): the origin failed — a 5xx from PHP or a dead /
     // timed-out worker (502). If the app marked this page usable on failure and we
@@ -1523,6 +1545,23 @@ where
         .extensions_mut()
         .insert(crate::routes::PhpTime(php_us));
     Ok(response)
+}
+
+/// Scan a buffered response; on a hit, count it and log it.
+fn guard_hit(
+    g: &crate::guard::Guard,
+    headers: &[(String, String)],
+    body: &[u8],
+    host: &str,
+    path: &str,
+) -> bool {
+    match g.scan_response(headers, body) {
+        Some(hit) => {
+            crate::guard::report(&hit, host, path, false);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The `store` step of `askr why`, from what `maybe_store` reported.
@@ -1808,7 +1847,13 @@ fn stream_response(
     status: u16,
     headers: Vec<(String, String)>,
     body: mpsc::Receiver<Result<Bytes, ()>>,
+    (host, path): (&str, &str),
 ) -> Response<ResBody> {
+    let guard = crate::guard::get();
+    if let Some(hit) = guard.and_then(|g| g.scan_response(&headers, b"")) {
+        crate::guard::report(&hit, host, path, false);
+        return withheld();
+    }
     let mut builder =
         Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK));
     for (name, value) in &headers {
@@ -1821,14 +1866,19 @@ fn stream_response(
         }
         builder = builder.header(name, value);
     }
-    builder
-        .body(PhpStreamBody { rx: body }.boxed())
-        .unwrap_or_else(|_| {
-            text(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "askr: bad stream response",
-            )
-        })
+    let body = PhpStreamBody { rx: body }.boxed();
+    let body = match guard {
+        Some(g) => {
+            crate::guard::GuardBody::new(body, g, host.to_string(), path.to_string()).boxed()
+        }
+        None => body,
+    };
+    builder.body(body).unwrap_or_else(|_| {
+        text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "askr: bad stream response",
+        )
+    })
 }
 
 /// Finish a response body, compressing it (br/gzip) when the client accepts it
@@ -1883,6 +1933,12 @@ fn build_response(
     }
 
     finish_body(builder, resp.body, &content_type, accept_encoding)
+}
+
+/// What the client gets instead of a response the output guard withheld. Says nothing
+/// about why: the server log does, and the client is not who needs to know.
+pub(crate) fn withheld() -> Response<ResBody> {
+    text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
 }
 
 fn text(status: StatusCode, msg: &str) -> Response<ResBody> {

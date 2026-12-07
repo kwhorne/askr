@@ -552,6 +552,7 @@ pub(crate) fn supervise(
             record_dir: config.record_dir.clone(),
             sandbox: config.sandbox,
             sandbox_required: config.sandbox_required,
+            output_guard: config.output_guard.enabled,
         };
         crate::admin::spawn(addr, info);
     }

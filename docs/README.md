@@ -28,7 +28,8 @@ requests against it, eliminating per-request framework bootstrap.
 | [Worker mode](WORKER_MODE.md) | Boot-once-serve-many, the Laravel worker script, per-request state reset, writing your own worker. |
 | [Power features](FEATURES.md) | Response cache + tag invalidation, coalescing, Pusher WS, `askr_defer`, CoW autoscaling, record/replay, fork test runner. |
 | [Auto-TLS (ACME)](AUTOTLS.md) | Obtain + renew Let's Encrypt certs over HTTP-01 (`--acme`) — no proxy. |
-| [Hardening / sandbox](SANDBOX.md) | seccomp no-exec + Landlock filesystem sandbox (`--sandbox`, Linux). |
+| [Hardening / sandbox](SANDBOX.md) | seccomp no-exec + Landlock filesystem sandbox (`--sandbox`, Linux), and Landlock for applications Askr runs. |
+| [Output guard](OUTPUT-GUARD.md) | Withhold any response that carries an application secret or the planted canary (`output_guard`). |
 | [Docker](DOCKER.md) | Official multi-arch GHCR image — one container replaces app+nginx+redis+queue+cron. |
 | [Benchmarks](BENCHMARKS.md) | Reproducible comparison vs FrankenPHP, PHP-FPM+nginx and RoadRunner — and the PHP-vs-I/O split that shaped the roadmap. |
 | [io_uring core (plan)](IO-URING.md) | Design notes for a Linux io_uring I/O core. **Deprioritised** — benchmarks show PHP is ~99.5% of request time, so I/O isn't the bottleneck. |
@@ -72,7 +73,7 @@ Building from source: [Building](BUILDING.md).
 | **Caching** | Response cache with tag invalidation, ESI fragment assembly, `PURGE`/`BAN`, per-path `[[cache.rule]]`, request coalescing, `stale-if-error`, and it survives restarts |
 | **Without Redis** | Shared-memory cache, sessions, atomic locks, counters, job queue and broadcasting, plus a Pusher-compatible WebSocket — with Laravel drivers in [`packages/laravel`](../packages/laravel) |
 | **Operations** | Zero-downtime rolling reload with canary judging, supervised queue workers, scheduler and sidecars, fleet-wide rate limiting, leak-aware recycling, record & replay, admin dashboard, Prometheus metrics, OpenTelemetry traces |
-| **Security** | Signed and verified self-update, seccomp + Landlock sandbox, body-size limits, `unsafe` confined to the PHP FFI boundary |
+| **Security** | Signed and verified self-update, seccomp + Landlock sandbox, output guard, body-size limits, `unsafe` limited to the PHP FFI, shared memory and process control |
 
 Each of these has its own page below, and the same content is published at
 [elyracode.com/docs/askr](https://elyracode.com/docs/askr/).

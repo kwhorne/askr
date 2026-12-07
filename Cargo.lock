@@ -107,6 +107,7 @@ dependencies = [
 name = "askr"
 version = "1.10.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "askr-php",
  "brotli",
