@@ -165,6 +165,12 @@ pub struct Config {
     /// `app_ports`: where the applications Askr runs listen, when it is not anywhere
     /// the kernel picks (see `managed::free_port`).
     pub app_ports: Option<(u16, u16)>,
+    /// The ports the workers connect to for Askr's own work (part of `sandbox_connect`
+    /// when that is set).
+    pub askr_ports: Vec<u16>,
+    /// `sandbox_learn`: watch the workers and sidecars, keep what they do in this file,
+    /// and leave the Landlock rules off meanwhile (see `crate::learn`).
+    pub sandbox_learn: Option<PathBuf>,
     /// `output_guard*`: withhold responses that carry a secret (see `crate::guard`).
     pub output_guard: crate::guard::Settings,
     /// Traffic shadowing: mirror sampled safe requests to this upstream URL for

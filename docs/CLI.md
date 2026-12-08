@@ -5,7 +5,8 @@ askr <command> [options]
 ```
 
 Commands: [`serve`](#askr-serve), [`test`](#askr-test), [`replay`](#askr-replay),
-[`doctor`](#askr-doctor), [`tune`](#askr-tune), [`cache-report`](#askr-cache-report), [`config-check`](#askr-config-check),
+[`doctor`](#askr-doctor), [`tune`](#askr-tune), [`cache-report`](#askr-cache-report),
+[`sandbox-report`](#askr-sandbox-report), [`config-check`](#askr-config-check),
 [`upgrade`](#askr-upgrade). Run `askr <command> --help` for the built-in help.
 
 Global: `-V`/`--version`, `-h`/`--help`. Logging verbosity is `RUST_LOG` (e.g.
@@ -106,6 +107,7 @@ the other flags are ignored). See [Configuration](CONFIGURATION.md).
 | `--sandbox` | off | Linux hardening: seccomp no-exec. See [SANDBOX](SANDBOX.md). |
 | `--sandbox-write <DIR>` | — | Landlock: writes allowed only here (repeatable). |
 | `--sandbox-required` | off | Refuse to serve if the sandbox doesn't fully apply, instead of warning and serving unhardened. Needs `--sandbox-write`: Askr runs PHP in-process, so seccomp alone doesn't stop a webshell being written. |
+| `--sandbox-learn <FILE>` | — | Watch what the workers and sidecars do — files written, ports connected to, what is read — and keep it in `FILE` for [`askr sandbox-report`](#askr-sandbox-report). Linux; staging only. The Landlock rules are off meanwhile. |
 | `--sandbox-connect <PORT>` | — | Landlock: the workers may connect only to this TCP port (repeatable); Askr adds the ports it needs. By port, not address; UDP is not restricted. Linux 6.7+. Implies `--sandbox`. |
 | `--sandbox-hide <DIR>` | — | Landlock: the workers can't read under this path, nor other processes' `/proc` (repeatable). Implies `--sandbox`, so seccomp no-exec is on too. |
 | `--output-guard` | off | Withhold responses that carry an application secret or the canary. See [Output guard](OUTPUT-GUARD.md). |
@@ -337,6 +339,36 @@ not forever.
 `--traffic-log` is a diagnostic, not a permanent setting. It costs one `write` per
 PHP-served request and the file grows with traffic; turn it on, learn something, turn
 it off.
+
+## `askr sandbox-report`
+
+Find out what the sandbox should allow by watching the application, instead of
+guessing and breaking it:
+
+```bash
+askr serve --config askr.toml --sandbox-learn /tmp/learn.json   # staging, a day of traffic
+askr sandbox-report /tmp/learn.json
+```
+
+```
+# Learned from 18342 requests over 1440 min (2210384 system calls seen).
+# A starting point, not a verdict: a code path this traffic never took (a password
+# reset e-mail, an export, a webhook) is not in it, and would fail under it. …
+
+[server]
+sandbox_write   = ["/srv/shop/storage", "/srv/shop/bootstrap", "/tmp"]
+sandbox_connect = [5432, 6379]
+sandbox_hide    = ["/home", "/mnt", "/opt", "/root", "/srv/other"]
+
+# Connections, by port. sandbox_connect goes by port, not address.
+#    5432 tcp         4120×  10.0.0.5
+#      53 udp         1830×  10.0.0.2  (UDP: sandbox_connect doesn't restrict it)
+#    9180 tcp          211×  127.0.0.1  (Askr adds this itself)
+…
+```
+
+See [Sandbox](SANDBOX.md#learn-what-the-application-needs) for how it watches and what
+it can't see.
 
 ## `askr tune`
 

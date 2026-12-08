@@ -6810,6 +6810,110 @@ listen = "127.0.0.1:{ADMIN}"
     echo.stop();
 }
 
+/// `sandbox_learn`: the workers and sidecars run as they would, and what they did —
+/// a file PHP writes, ports PHP and a sidecar connect to — comes back from
+/// `askr sandbox-report` as the configuration to start from. Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_learn_suggests_what_the_application_did() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = unique_dir("sandbox-learn");
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("public")).unwrap();
+    std::fs::create_dir_all(app.join("storage/logs")).unwrap();
+    let (php_to, sidecar_to) = (
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+    );
+    let (p, q) = (
+        php_to.local_addr().unwrap().port(),
+        sidecar_to.local_addr().unwrap().port(),
+    );
+    std::fs::write(
+        app.join("public/index.php"),
+        format!(
+            "<?php file_put_contents(__DIR__ . '/../storage/logs/app.log', 'x', FILE_APPEND); \
+             $f = @fsockopen('127.0.0.1', {p}, $errno, $errstr, 2); \
+             echo $f ? 'connected' : \"refused $errno\";"
+        ),
+    )
+    .unwrap();
+    let probe = dir.join("probe.sh");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/bash\n(echo > /dev/tcp/127.0.0.1/{q}) 2>/dev/null\nexec sleep 300\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let learned = dir.join("learn.json");
+
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/public"
+workers = "1"
+sandbox_learn = "{LEARN}"
+
+[[sidecar]]
+command = "{PROBE}"
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LEARN}", learned.to_str().unwrap())
+        .replace("{PROBE}", probe.to_str().unwrap()),
+    );
+    // Nothing is refused while it learns: the page works as it would.
+    for _ in 0..3 {
+        let r = get(s.port, "/");
+        assert_eq!(r.body, "connected", "{}", s.log_contents());
+    }
+    assert!(app.join("storage/logs/app.log").exists());
+
+    let report = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_askr"))
+            .arg("sandbox-report")
+            .arg(&learned)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // Saved every five seconds.
+    wait_for("the learned connections", Duration::from_secs(15), || {
+        learned.exists() && {
+            let r = report();
+            r.contains(&format!("{p}")) && r.contains(&format!("{q}"))
+        }
+    });
+    let r = report();
+    let line = |key: &str| {
+        r.lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("no {key} in\n{r}"))
+            .to_string()
+    };
+    let storage = std::fs::canonicalize(app.join("storage")).unwrap();
+    assert!(
+        line("sandbox_write").contains(&format!("{:?}", storage.to_str().unwrap())),
+        "{r}"
+    );
+    // PHP connects from a thread of its own: still known as TCP.
+    assert!(r.lines().any(|l| l.contains(&format!(" {p} tcp"))), "{r}");
+    let connect = line("sandbox_connect");
+    assert!(
+        connect.contains(&p.to_string()) && connect.contains(&q.to_string()),
+        "{r}"
+    );
+    assert!(r.contains("A starting point"), "{r}");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&learned).unwrap()).unwrap();
+    assert!(json["requests"].as_u64().unwrap() >= 3, "{json}");
+    drop((php_to, sidecar_to));
+}
+
 /// `sandbox_hide` for the PHP workers: the hidden directory and other processes'
 /// environments are unreadable, while the application, a shared `.env` it links to and
 /// the rest of the system are not. Linux with Landlock only.

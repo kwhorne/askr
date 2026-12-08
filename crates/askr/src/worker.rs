@@ -44,16 +44,27 @@ pub fn run_worker(
     if config.sandbox {
         let mut hide = config.sandbox_hide.clone();
         hide.extend(keys);
-        crate::sandbox::apply_or_refuse(&crate::sandbox::SandboxConfig {
+        let mut cfg = crate::sandbox::SandboxConfig {
             write_paths: config.sandbox_write.clone(),
             hide,
             reallow: crate::sandbox::worker_reallow(&config),
             connect: config.sandbox_connect.clone(),
             required: config.sandbox_required,
-        });
+        };
+        if config.sandbox_learn.is_some() {
+            // Learning sees what the application does only if nothing refuses it. The
+            // egress key files stay hidden: learning has no need of them.
+            cfg.write_paths.clear();
+            cfg.connect.clear();
+            cfg.hide = crate::egress::hidden(config.egress.as_deref());
+        }
+        crate::sandbox::apply_or_refuse(&cfg);
     } else {
         crate::sandbox::restrict_outside(&config);
     }
+    // Last, on the one thread there is: the filter that hands its system calls to the
+    // master is this thread's and every thread's it starts.
+    crate::learn::observe_here();
 
     // Boot the interpreter (its own dedicated thread) before the runtime.
     // Worker mode boots the app once; otherwise each request runs fresh.

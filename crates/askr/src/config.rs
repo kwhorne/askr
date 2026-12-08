@@ -626,6 +626,10 @@ pub struct ServerSection {
     /// kernel picks a port for each start.
     #[serde(default)]
     pub app_ports: Option<String>,
+    /// Learn what the application does under real traffic, and keep it in this file for
+    /// `askr sandbox-report` (Linux; staging only). The Landlock rules are off meanwhile.
+    #[serde(default)]
+    pub sandbox_learn: Option<PathBuf>,
     /// Withhold a response that contains one of the application's secrets or the canary
     /// (see `crate::guard`).
     #[serde(default)]
@@ -1111,6 +1115,7 @@ impl Default for ServerSection {
             sandbox_hide: Vec::new(),
             sandbox_connect: Vec::new(),
             app_ports: None,
+            sandbox_learn: None,
             output_guard: false,
             output_guard_env: Vec::new(),
             output_guard_patterns: false,
@@ -1478,6 +1483,11 @@ impl FileConfig {
             !self.server.sandbox_connect.contains(&0),
             "server.sandbox_connect: 0 is not a port"
         );
+        anyhow::ensure!(
+            self.server.sandbox_learn.is_none() || !self.server.sandbox_required,
+            "server.sandbox_learn turns the Landlock rules off while it learns, and \
+             sandbox_required asks for them: learn on staging without sandbox_required"
+        );
 
         if let Some(script) = &self.worker.script {
             anyhow::ensure!(
@@ -1663,7 +1673,11 @@ impl FileConfig {
             Some(r) => {
                 Some(parse_port_range(r).map_err(|e| anyhow::anyhow!("server.app_ports: {e}"))?)
             }
-            None if !self.server.sandbox_connect.is_empty() && !apps.is_empty() => {
+            // Learning too: what it suggests must be the ports the applications will use.
+            None if (!self.server.sandbox_connect.is_empty()
+                || self.server.sandbox_learn.is_some())
+                && !apps.is_empty() =>
+            {
                 Some(DEFAULT_APP_PORTS)
             }
             None => None,
@@ -1679,9 +1693,9 @@ impl FileConfig {
                 apps.len()
             );
         }
-        let sandbox_connect = if self.server.sandbox_connect.is_empty() {
-            Vec::new()
-        } else {
+        // What the workers connect to for Askr's own work: added to `sandbox_connect`,
+        // and left out of what `sandbox-report` suggests.
+        let askr_ports = {
             let mut needed: Vec<u16> = Vec::new();
             if let Some(u) = &upstream {
                 needed.extend(u.ports());
@@ -1701,7 +1715,12 @@ impl FileConfig {
                 needed.extend(url_port(url));
             }
             needed.extend(telemetry_ports());
-            worker_connect(&self.server.sandbox_connect, needed)
+            worker_connect(&[], needed)
+        };
+        let sandbox_connect = if self.server.sandbox_connect.is_empty() {
+            Vec::new()
+        } else {
+            worker_connect(&self.server.sandbox_connect, askr_ports.iter().copied())
         };
         let r = self.assemble(Checked {
             listen,
@@ -1720,6 +1739,7 @@ impl FileConfig {
             acme_http,
             sandbox_connect,
             app_ports,
+            askr_ports,
         });
         if let Some(e) = &r.config.egress {
             // What the workers and every application must read, and what an application
@@ -1777,6 +1797,7 @@ impl FileConfig {
             acme_http,
             sandbox_connect,
             app_ports,
+            askr_ports,
         } = checked;
         let tls_self_signed = self.tls.self_signed;
         // ACME counts as TLS: the resolved config has to say the server will speak HTTPS,
@@ -1827,6 +1848,8 @@ impl FileConfig {
                 sandbox_hide: self.server.sandbox_hide,
                 sandbox_connect,
                 app_ports,
+                askr_ports,
+                sandbox_learn: self.server.sandbox_learn,
                 output_guard: crate::guard::Settings {
                     enabled: self.server.output_guard,
                     env: self.server.output_guard_env,
@@ -2286,6 +2309,8 @@ pub(crate) struct Checked {
     pub sandbox_connect: Vec<u16>,
     /// `app_ports`, or its default when the workers' connections are restricted.
     pub app_ports: Option<(u16, u16)>,
+    /// The ports the workers connect to for Askr's own work.
+    pub askr_ports: Vec<u16>,
     pub admin_listen: Option<SocketAddr>,
     pub acme_http: Option<SocketAddr>,
 }

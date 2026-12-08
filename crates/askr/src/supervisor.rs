@@ -495,6 +495,7 @@ pub(crate) fn supervise(
                 // the rest of their sandbox.
                 if kind != Kind::Web {
                     crate::sandbox::restrict_outside(&config);
+                    crate::learn::observe_here();
                 }
                 let code = match kind {
                     Kind::Web => {

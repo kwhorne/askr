@@ -24,6 +24,7 @@ mod ffi;
 mod guard;
 #[cfg(feature = "http3")]
 mod http3;
+mod learn;
 mod managed;
 mod metrics;
 mod ns;
@@ -362,6 +363,13 @@ enum Command {
         #[arg(long)]
         sandbox_connect: Vec<u16>,
 
+        /// Learn what the application does (files it writes, ports it connects to, what
+        /// it reads) and keep it in this file for `askr sandbox-report`. Linux, staging
+        /// only: every watched system call waits for the master, and the Landlock rules
+        /// are off while it learns.
+        #[arg(long, value_name = "FILE")]
+        sandbox_learn: Option<PathBuf>,
+
         /// Withhold any response that contains one of the application's secrets
         /// (APP_KEY, *_PASSWORD, *_SECRET, … from the environment and .env) or the
         /// canary Askr plants in the environment. See docs/OUTPUT-GUARD.md.
@@ -449,6 +457,13 @@ enum Command {
         /// How many URL patterns to list.
         #[arg(long, default_value_t = 15)]
         top: usize,
+    },
+
+    /// Read a file `serve --sandbox-learn` wrote and suggest `sandbox_write`,
+    /// `sandbox_connect` and `sandbox_hide` from what the application did.
+    SandboxReport {
+        /// The file `serve --sandbox-learn` (or `sandbox_learn`) wrote.
+        file: PathBuf,
     },
 
     /// Measure the app and suggest workers, memory caps and cache sizes.
@@ -602,6 +617,7 @@ fn main() -> anyhow::Result<()> {
             sandbox_required,
             sandbox_hide,
             sandbox_connect,
+            sandbox_learn,
             output_guard,
             pusher,
             pusher_secret,
@@ -701,6 +717,7 @@ fn main() -> anyhow::Result<()> {
                         sandbox_connect,
                         // Config-file only: the CLI runs no application of its own.
                         app_ports: None,
+                        sandbox_learn,
                         output_guard,
                         // Config-file only.
                         output_guard_env: Vec::new(),
@@ -796,12 +813,20 @@ fn main() -> anyhow::Result<()> {
                     !file.server.sandbox_connect.contains(&0),
                     "--sandbox-connect: 0 is not a port"
                 );
+                anyhow::ensure!(
+                    file.server.sandbox_learn.is_none() || !file.server.sandbox_required,
+                    "--sandbox-learn turns the Landlock rules off while it learns, and \
+                     --sandbox-required asks for them: learn on staging without it"
+                );
+                let askr_ports = {
+                    let mut needed = config::telemetry_ports();
+                    needed.extend(file.server.shadow_to.as_deref().and_then(config::url_port));
+                    config::worker_connect(&[], needed)
+                };
                 let sandbox_connect = if file.server.sandbox_connect.is_empty() {
                     Vec::new()
                 } else {
-                    let mut needed = config::telemetry_ports();
-                    needed.extend(file.server.shadow_to.as_deref().and_then(config::url_port));
-                    config::worker_connect(&file.server.sandbox_connect, needed)
+                    config::worker_connect(&file.server.sandbox_connect, askr_ports.iter().copied())
                 };
                 file.assemble(config::Checked {
                     listen,
@@ -820,6 +845,7 @@ fn main() -> anyhow::Result<()> {
                     acme_http: Some(acme_http),
                     sandbox_connect,
                     app_ports: None,
+                    askr_ports,
                 })
             };
             if let Some(w) = config::l2_sharing_warning(&r.config, &config::l2_backends()) {
@@ -1148,11 +1174,17 @@ fn main() -> anyhow::Result<()> {
                 || has_sidecars
                 || !config.apps.is_empty()
                 || config.egress.is_some()
+                || config.sandbox_learn.is_some()
                 || acme;
             if cow {
                 anyhow::ensure!(
                     config.worker_script.is_some(),
                     "--cow requires --worker-script ([worker] script)"
+                );
+                anyhow::ensure!(
+                    config.sandbox_learn.is_none(),
+                    "--cow cannot learn the sandbox (--sandbox-learn): run without --cow \
+                     while learning; what it learns holds for --cow too"
                 );
                 anyhow::ensure!(
                     config.apps.is_empty(),
@@ -1192,9 +1224,15 @@ fn main() -> anyhow::Result<()> {
                 }
                 r
             } else {
-                supervise(listener, config, ini, workers, admin_listen, sidecars)
+                if let Some(file) = config.sandbox_learn.clone() {
+                    start_learning(file, &config)?;
+                }
+                let r = supervise(listener, config, ini, workers, admin_listen, sidecars);
+                learn::flush();
+                r
             }
         }
+        Command::SandboxReport { file } => learn::report(&file),
         Command::CacheReport { file, ttl, top } => {
             let ttls: Vec<u64> = ttl.into_iter().filter(|t| *t > 0).collect();
             anyhow::ensure!(!ttls.is_empty(), "--ttl needs at least one positive value");
@@ -1484,6 +1522,52 @@ fn parse_size(s: &str) -> anyhow::Result<usize> {
 /// shared across children via CoW), then forks a fresh process per test file —
 /// perfect isolation (no state bleed between files) with parallelism, and no
 /// cold boot per file. Reuses the single-threaded-fork discipline from CoW.
+/// `--sandbox-learn`: the channel the processes send their system calls down, opened in
+/// the master before anything forks, and what the report needs to know about this server.
+fn start_learning(file: PathBuf, config: &server::Config) -> anyhow::Result<()> {
+    learn::prepare().map_err(|e| anyhow::anyhow!("--sandbox-learn: {e}"))?;
+    let mut apps: Vec<String> = Vec::new();
+    let mut add = |p: &std::path::Path| {
+        let p = p.display().to_string();
+        if !p.is_empty() && !apps.contains(&p) {
+            apps.push(p);
+        }
+    };
+    for root in std::iter::once(&config.docroot).chain(config.sites.iter().map(|s| &s.docroot)) {
+        // A release's `current` link, resolved: the paths the processes use.
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if let Some(parent) = root.parent() {
+            add(parent);
+        }
+    }
+    for a in &config.apps {
+        add(&std::fs::canonicalize(&a.dir).unwrap_or_else(|_| a.dir.clone()));
+    }
+    let top_level = std::fs::read_dir("/")
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| format!("/{}", e.file_name().to_string_lossy()))
+                .collect()
+        })
+        .unwrap_or_default();
+    tracing::warn!(
+        file = %file.display(),
+        "sandbox learning: every file the workers and sidecars open and every connection \
+         they make is noted, and waits for the master while it is. For staging, not \
+         production. The Landlock rules are off meanwhile; see `askr sandbox-report`"
+    );
+    learn::start(
+        file,
+        learn::Context {
+            apps,
+            askr_ports: config.askr_ports.clone(),
+            top_level,
+        },
+    );
+    Ok(())
+}
+
 fn run_test(
     paths: Vec<PathBuf>,
     root: Option<PathBuf>,

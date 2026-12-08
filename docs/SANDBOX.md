@@ -153,6 +153,57 @@ What it doesn't do:
 On an older kernel the workers log a warning and connect where they like. With
 `sandbox_required`, they refuse to serve, as they do for the rest of the sandbox.
 
+## Learn what the application needs
+
+Every rule above can break an application that needs what it takes away, which is why
+sandboxes so often stay off. Instead of guessing, let Askr watch:
+
+```bash
+askr serve --config askr.toml --sandbox-learn /tmp/learn.json
+askr sandbox-report /tmp/learn.json
+```
+
+While it learns, each worker, queue worker, scheduler and `[[sidecar]]` process hands
+some of its system calls to the master: opening a file, creating, renaming or removing
+one, and `connect`. The master reads the path or address from the process's memory,
+notes it, and lets the call go on unchanged. Nothing is refused, so nothing breaks. The
+Landlock rules (`sandbox_write`, `sandbox_hide`, `sandbox_connect`) are off meanwhile,
+since what they refuse could not be seen; seccomp no-exec and the egress proxy's hidden
+key files stay as they are. The file is written every five seconds and when Askr stops.
+
+`askr sandbox-report` turns it into the configuration to start from:
+
+- **`sandbox_write`**: the directories written in, widened to the first directory inside
+  the application (`storage`, `bootstrap`) and to `/tmp`.
+- **`sandbox_connect`**: the ports connected to over TCP, without the ones Askr adds
+  itself. UDP ports are listed, but not suggested: Landlock doesn't restrict UDP.
+- **`sandbox_hide`**: the directories at `/` that nothing read and no application lives
+  in, other than what every process needs (`/usr`, `/etc`, `/lib`, `/var`, …).
+
+It also lists every port with a few of the addresses connected to, the directories
+written in, and how much was read under each top-level directory, so you can check the
+suggestions.
+
+What to know:
+
+- **It learns what the traffic reached, and nothing else.** A code path the traffic
+  never took (the e-mail a password reset sends, a monthly export, a webhook from a
+  provider) is not in the report, and would fail under the rules it suggests. Run the
+  test suite and a day of staging traffic through it, and read the lists, not only the
+  suggestion.
+- **Staging, not production.** Each watched system call (opening a file, connecting,
+  making a directory) waits for the master to note it: about 10–15 µs each. A page that
+  opens no files runs as fast as without; one that reads 20 files and writes one fell
+  from about 68,000 to 12,000 requests a second in our measurement (4 workers, p50
+  0.18 ms → 1.15 ms).
+- **Linux 5.5 or later**, and the master must be able to read its workers' memory:
+  `kernel.yama.ptrace_scope` 0 or 1 (most distributions). At 2 or 3 Askr refuses to
+  start learning. Not with `sandbox_required`, which asks for the rules learning turns
+  off, nor with `--cow`.
+- **Applications Askr runs** (`[server.app]`, `[site.app]`) aren't watched yet: their
+  own `sandbox_*` keys are set by hand. The connections the workers make to them use
+  `app_ports`, which is set while learning too, so the suggestion holds.
+
 ## Fail closed: `--sandbox-required`
 
 By default the sandbox is **advisory**. A kernel without Landlock, a container without

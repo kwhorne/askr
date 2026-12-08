@@ -7,6 +7,14 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Added
 
+- **`askr sandbox-report` and `--sandbox-learn`: a sandbox learned from the
+  application** (Linux 5.5+, staging). While learning, the workers and sidecars hand the
+  system calls that open, write, rename or remove files, and `connect`, to the master,
+  which notes the path or address and lets the call go on unchanged. Nothing is refused.
+  `askr sandbox-report` then suggests `sandbox_write`, `sandbox_connect` and
+  `sandbox_hide`, with the ports, addresses and directories it rests on. It only knows
+  what the traffic reached, and says so. See
+  [docs/SANDBOX.md](docs/SANDBOX.md#learn-what-the-application-needs).
 - **`sandbox_connect` for the PHP workers** (`[server] sandbox_connect = [5432, 6379]`,
   `--sandbox-connect`; Linux 6.7+). The workers, and the queue workers, scheduler and
   `[[sidecar]]` commands beside them, may open TCP connections only to the listed ports.
