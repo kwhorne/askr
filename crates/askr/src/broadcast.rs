@@ -10,12 +10,21 @@
 //! A light seqlock per slot keeps reads consistent under concurrent writes; a
 //! slow reader that falls more than a ring behind simply drops the oldest
 //! events (fine for live updates).
+//!
+//! Each slot is 16 KiB and starts on a page: room for a Pusher event's 10 KB of `data`,
+//! JSON-escaped, with its name and bookkeeping. Memory is taken a page at a time as it
+//! is written, so a ring of small events costs about a page per slot — 4 MB — and only
+//! large events use the rest.
 
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-pub(crate) const CHAN_MAX: usize = 64;
-pub(crate) const PAYLOAD_MAX: usize = 3072;
+/// Channel names, on publish and on subscribe. Askr's own limit: long enough for
+/// Laravel's model channels (`private-App.Models.Team.Member.{uuid}`).
+pub(crate) const CHAN_MAX: usize = 200;
+/// The event as stored: the rest of a 16 KiB slot.
+pub(crate) const PAYLOAD_MAX: usize = SLOT_SIZE - 16 - CHAN_MAX;
+const SLOT_SIZE: usize = 16 * 1024;
 const RING_SLOTS: u64 = 1024;
 
 #[repr(C)]
@@ -30,9 +39,13 @@ struct Event {
 #[repr(C)]
 struct Ring {
     write_seq: AtomicU64,
-    _pad: [u64; 7],
+    /// To the end of the first page, so that every slot starts on one.
+    _pad: [u64; 511],
     slots: [Event; RING_SLOTS as usize],
 }
+
+const _: () = assert!(std::mem::size_of::<Event>() == SLOT_SIZE);
+const _: () = assert!(std::mem::offset_of!(Ring, slots) == 4096);
 
 static RING_PTR: AtomicPtr<Ring> = AtomicPtr::new(ptr::null_mut());
 

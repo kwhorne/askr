@@ -5089,10 +5089,32 @@ fn pusher_apps_keep_their_channels_and_their_senders_apart() {
     let r = trigger(s.port, "nope", "shop-key", "shop-secret", &body);
     assert_eq!(r.status, 404, "{}", r.body);
 
+    // What Pusher takes, Askr takes: 10 KB of `data`, a JSON document as Laravel sends
+    // it — escaped once more inside the event — on a channel named for a model.
+    let model = "App.Models.Organization.Member.9b2f6c1e-3d4a-4f5b-8c7d-0e1f2a3b4c5d.activity";
+    other.send(
+        &serde_json::json!({"event": "pusher:subscribe", "data": {"channel": model}}).to_string(),
+    );
+    let ok = other.recv(Duration::from_secs(3)).unwrap_or_default();
+    assert!(ok.contains("subscription_succeeded"), "{ok}");
+    let mut data = String::from("{\"rows\":[");
+    while data.len() < 10_000 {
+        data.push_str("{\"id\":1,\"name\":\"a \\\"quoted\\\" name\"},");
+    }
+    data.push_str("{}]}");
+    assert!(data.len() <= 10_240);
+    let body = serde_json::json!({"name": "big", "channels": [model], "data": data}).to_string();
+    let r = trigger(s.port, "shop", "shop-key", "shop-secret", &body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let got = other.recv(Duration::from_secs(3)).expect("the 10 KB event");
+    let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(v["channel"], model);
+    assert_eq!(v["data"].as_str(), Some(data.as_str()), "arrives whole");
+
     // More than the broadcast ring holds is an error the app sees, not a silent 200.
     let big = format!(
         r#"{{"name":"big","channels":["orders"],"data":"{}"}}"#,
-        "x".repeat(4000)
+        "x".repeat(17_000)
     );
     let r = trigger(s.port, "shop", "shop-key", "shop-secret", &big);
     assert_eq!(r.status, 413, "{}", r.body);

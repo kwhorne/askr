@@ -13,7 +13,7 @@
 //! announced as gone.
 //!
 //! Limits, Pusher's where it has one: `user_id` 128 bytes, `user_info` 1 KB, 100 members
-//! per channel; channel names 64 bytes, as for every event the ring carries. One user may
+//! per channel; channel names 200 bytes, as for every event the ring carries. One user may
 //! hold [`MAX_PER_USER`] subscriptions in an app, so that one signed-in user opening
 //! sockets cannot fill the table for everyone. Members are known per Askr instance: with
 //! the SQL broadcast backend spanning several machines, each lists only the members

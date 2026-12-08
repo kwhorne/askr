@@ -314,8 +314,8 @@ Checked end to end with `laravel-rust` 0.1.4 and `pusher-js` 8.6:
 - an unknown key gets Pusher's error `4001`.
 
 Presence channels list their members and announce who joins and leaves (see
-[Features](FEATURES.md#presence-channels)). Limits: channel names up to 64 bytes, events up
-to 3 KB (see [Features](FEATURES.md#limits)).
+[Features](FEATURES.md#presence-channels)). Limits: channel names up to 200 bytes, and
+Pusher's 10 KB of event data (see [Features](FEATURES.md#limits)).
 
 ## Differences from running the binary directly
 
