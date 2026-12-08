@@ -642,6 +642,7 @@ fn client() -> anyhow::Result<Client> {
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.enforce_http(false);
     http.set_connect_timeout(Some(Duration::from_secs(10)));
+    http.set_nodelay(true);
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_or_http()
@@ -750,7 +751,11 @@ async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
             loop {
                 let slot = slots.clone().acquire_owned().await?;
                 match l.accept().await {
-                    Ok((stream, _)) => connection(stream, state.clone(), slot),
+                    Ok((stream, _)) => {
+                        // A streamed completion is many small writes: no Nagle delay.
+                        let _ = stream.set_nodelay(true);
+                        connection(stream, state.clone(), slot)
+                    }
                     Err(e) => accept_failed(e).await,
                 }
             }
