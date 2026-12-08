@@ -78,4 +78,7 @@ restart, use normal worker mode (without `--cow`).
 - **CoW mode:** you recycle workers often (low `--max-requests`) and want cheap
   respawns + memory sharing, and your extensions are fork-safe.
 - **Normal worker mode:** you want zero-downtime rolling/canary reloads
-  (`SIGHUP`), the admin plane, or queue/scheduler sidecars in the same binary.
+  (`SIGHUP`), the admin plane, or queue/scheduler sidecars in the same binary. Also when
+  Askr runs an application (`[server.app]` / `[site.app]`) or the egress proxy
+  (`[egress]`): the CoW template has no supervisor for either, and refuses to start with
+  them.

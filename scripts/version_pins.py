@@ -24,6 +24,9 @@ PATTERNS = [
     ("full", re.compile(r"askr:(\d+\.\d+\.\d+)(?=-full\b|\b)")),
     ("minor", re.compile(r"askr:(\d+\.\d+)(?=-full\b|\b)(?![\d.])")),
     ("minor", re.compile(r"`:(\d+\.\d+)(?:-full)?`")),
+    # A moving tag in a shell comment, outside backticks: `askr:1.11.0  # or :1.11 to follow
+    # patches`. Nothing matched it, and it said `:1.10` in the 1.11.0 release commit.
+    ("minor", re.compile(r"\bor :(\d+\.\d+)(?:-full)? to follow\b")),
     ("full", re.compile(r"`(\d+\.\d+\.\d+)-full`")),
     ("full", re.compile(r"<strong>v(\d+\.\d+\.\d+)</strong>")),
     ("full", re.compile(r"Version \*\*(\d+\.\d+\.\d+)\*\*")),
