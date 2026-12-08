@@ -3,7 +3,25 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.11.0 — 2026-12-08
+
+Askr runs Laravel Rust applications as well as it runs PHP, and keeps their secrets in.
+
+New:
+- An output guard withholds a response that carries one of the application's secrets.
+- An egress proxy adds API keys to outgoing calls, so PHP never holds them.
+- Landlock applies to the applications Askr runs, and `sandbox_hide` hides paths from the
+  workers and the applications.
+- A hung application is replaced, and one application can be deployed alone.
+- Presence channels list their members, and events go up to Pusher's 10 KB.
+- Askr in front of an application that is its own HTTP server is faster, and compression
+  and the output guard cost less.
+
+Every fix was checked with an end-to-end test that fails without it, on macOS and Linux.
+The Rust application path was measured with a Laravel Rust 0.2.0 application behind
+`[server.app]` on Linux, against nginx in front of the same application. The one default
+that is not the old behaviour, hang detection, is explained under *Changed*, and
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1110) lists what you may notice.
 
 ### Added
 

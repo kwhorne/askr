@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "askr"
-version = "1.10.1"
+version = "1.11.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "askr-php"
-version = "1.10.1"
+version = "1.11.0"
 dependencies = [
  "cc",
  "serde_json",
