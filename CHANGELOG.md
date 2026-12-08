@@ -3,6 +3,32 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Added
+
+- **`askr sandbox-report` points calls to port 443 at the egress proxy.** When the
+  application connected to 443, the report notes that an `[[egress.route]]` can make
+  those calls with the key out of PHP's reach, and that 443 can then leave
+  `sandbox_connect`.
+
+### Fixed
+
+- **An egress answer withheld as a `502` was also counted as forwarded**, and logged as
+  forwarded before it was judged. It now counts as `failed` alone, and only an answer PHP
+  gets is logged as forwarded.
+- **sandbox-learn said nothing about a process it could not read.** A process that makes
+  itself non-dumpable closes its memory to the master, and its calls were dropped without
+  a word, which made the report look complete. They are now counted, and the report and
+  the log say so.
+- **sandbox-learn widened an `O_TMPFILE` write one directory too far.** Such an `open`
+  names the directory the file is made in, and the directory above it was suggested for
+  `sandbox_write`. It now suggests the directory itself.
+- **The learn file was readable by other users**, though it names the application's
+  paths, ports and addresses. It is now written `0600`, not through a link left in its
+  place. Its temporary file is now `<file>.tmp`; before, the extension was replaced, so
+  `learn.json` wrote `learn.tmp` and would overwrite a file of that name.
+
 ## 1.13.0 — 2026-12-08
 
 Learn the sandbox for a Laravel Rust application, not only for PHP.
