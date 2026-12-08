@@ -110,6 +110,14 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   though not written. The workers now log a warning saying so and serve as before,
   `sandbox_required` or not. An application Askr runs with `sandbox_required` is not
   started on such a kernel, and `apps[].sandbox.missing` says why.
+- **The egress proxy, hardened before release.** `TRACE` (which echoes the key back) and
+  `CONNECT` are never forwarded, and `methods` can't allow them; method-override headers
+  are dropped, so `methods = ["POST"]` can't be turned into a `DELETE` at the API; with
+  `paths`, a doubly encoded path (`%252F`) is refused. A failed accept no longer ends the
+  proxy, connections are capped at 1024, and a client has 30 seconds to send its headers.
+  A key file must be a regular file of at most 16 KB, and is read off the request
+  threads, so a FIFO or a slow mount can't hang the proxy. Found by the review before
+  release.
 - Dependencies updated past four RustSec advisories: `serde_json` 1.0.157
   (RUSTSEC-2026-0650, a stack overflow parsing untrusted JSON — Askr parses the frames
   WebSocket clients send to the Pusher endpoint, so one client could crash a worker;

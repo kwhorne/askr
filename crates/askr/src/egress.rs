@@ -589,10 +589,31 @@ impl Keys {
     }
 }
 
+/// The most a key file may hold. API keys are a few hundred bytes; a JWT a few KB.
+const MAX_KEY: u64 = 16 * 1024;
+
 /// The header value for `r`: its file's contents, without the trailing newline an editor
 /// leaves, put into `value`. Never logged.
 fn read_key(r: &Route) -> Result<HeaderValue, String> {
-    let raw = std::fs::read_to_string(&r.secret_file).map_err(|e| e.kind().to_string())?;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Non-blocking, so a FIFO put where the key should be can't hang the proxy in
+    // `open`; then only a regular file, and only as much of it as a key can be.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&r.secret_file)
+        .map_err(|e| e.kind().to_string())?;
+    if !f.metadata().map_err(|e| e.kind().to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut raw = String::new();
+    f.take(MAX_KEY + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| e.kind().to_string())?;
+    if raw.len() as u64 > MAX_KEY {
+        return Err(format!("over {MAX_KEY} bytes, too long for a key"));
+    }
     let key = raw.trim();
     if key.is_empty() {
         return Err("the file is empty".into());
@@ -707,17 +728,31 @@ async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
         tokio::spawn(async move {
             loop {
                 hup.recv().await;
-                state.keys.reload(&state.settings);
-                tracing::info!("egress: key files read again");
+                // Off the runtime's threads: a key file on a slow mount must not hold up
+                // the requests in flight.
+                let st = state.clone();
+                if tokio::task::spawn_blocking(move || st.keys.reload(&st.settings))
+                    .await
+                    .is_ok()
+                {
+                    tracing::info!("egress: key files read again");
+                }
             }
         });
     }
+    // At most this many connections at once; the next waits to be accepted. The proxy
+    // is loopback only, but a runaway client in the application must not use up its
+    // file descriptors and leave every other route without one.
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     match &settings.listen {
         Listen::Tcp(addr) => {
             let l = tokio::net::TcpListener::bind(addr).await?;
             loop {
-                let (stream, _) = l.accept().await?;
-                connection(stream, state.clone());
+                let slot = slots.clone().acquire_owned().await?;
+                match l.accept().await {
+                    Ok((stream, _)) => connection(stream, state.clone(), slot),
+                    Err(e) => accept_failed(e).await,
+                }
             }
         }
         Listen::Unix(path) => {
@@ -729,14 +764,33 @@ async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
             // Only the user Askr runs as may connect.
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
             loop {
-                let (stream, _) = l.accept().await?;
-                connection(stream, state.clone());
+                let slot = slots.clone().acquire_owned().await?;
+                match l.accept().await {
+                    Ok((stream, _)) => connection(stream, state.clone(), slot),
+                    Err(e) => accept_failed(e).await,
+                }
             }
         }
     }
 }
 
-fn connection<S>(stream: S, state: Arc<State>)
+/// Connections served at once. Each request holds one while it waits on the API, and
+/// a model may take minutes to answer.
+const MAX_CONNECTIONS: usize = 1024;
+
+/// How long a client has to send a request's headers, and how long an idle
+/// keep-alive connection is kept: hyper's timer covers both.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An accept that fails — out of file descriptors, a connection reset before it was
+/// taken — ends that connection, never the proxy. A pause, so a lasting `EMFILE` is
+/// neither a busy loop nor a flood of log lines.
+async fn accept_failed(e: std::io::Error) {
+    tracing::warn!(error = %e, "egress: could not accept a connection");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+fn connection<S>(stream: S, state: Arc<State>, slot: tokio::sync::OwnedSemaphorePermit)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -746,8 +800,11 @@ where
             async move { Ok::<_, std::convert::Infallible>(handle(req, &state).await) }
         });
         let _ = hyper::server::conn::http1::Builder::new()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(HEADER_TIMEOUT)
             .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
             .await;
+        drop(slot);
     });
 }
 
@@ -783,6 +840,12 @@ fn dropped(name: &HeaderName) -> bool {
             | "upgrade"
             | "forwarded"
             | "x-real-ip"
+            // The method is the one the request was sent with, and the one `methods`
+            // checked: an API that honours an override would otherwise run a DELETE
+            // that arrived as a POST.
+            | "x-http-method-override"
+            | "x-http-method"
+            | "x-method-override"
     ) || name.as_str().starts_with("x-forwarded-")
 }
 
@@ -803,13 +866,18 @@ fn split(path: &str) -> Option<(&str, &str)> {
 /// Does the route's `paths` allow `rest` (the path on the target, without its leading
 /// `/`)? A prefix matches itself and what lies below it: `/v1/chat` allows
 /// `/v1/chat/completions` but not `/v1/chatter`. With `paths` set, a path with an encoded
-/// `/` or `\` is refused, so a server that decodes them cannot be led out of the prefix.
+/// `/` or `\`, or an encoded `%` (`%252F`, for a server that decodes twice), is refused,
+/// so a server that decodes them cannot be led out of the prefix.
 fn path_allowed(paths: &[String], rest: &str) -> bool {
     if paths.is_empty() {
         return true;
     }
     let lower = rest.to_ascii_lowercase();
-    if lower.contains("%2f") || lower.contains("%5c") || rest.contains('\\') {
+    if lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%25")
+        || rest.contains('\\')
+    {
         return false;
     }
     let path = format!("/{rest}");
@@ -824,13 +892,24 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let started = Instant::now();
+    // TRACE echoes the request back, key included; CONNECT asks for a tunnel past the
+    // route. Never forwarded, whatever `methods` says.
+    if method == Method::TRACE || method == Method::CONNECT {
+        tracing::warn!(method = %method, path = %path, "egress: a method never forwarded");
+        return plain(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("askr egress: {method} is never forwarded"),
+        );
+    }
     let Some((name, rest)) = split(&path) else {
+        tracing::warn!(method = %method, path = %path, "egress: not a path it forwards");
         return plain(
             StatusCode::BAD_REQUEST,
             "askr egress: not a path this proxy forwards".into(),
         );
     };
     let Some(i) = st.settings.routes.iter().position(|r| r.name == name) else {
+        tracing::warn!(method = %method, path = %path, "egress: no route by that name");
         return plain(
             StatusCode::NOT_FOUND,
             format!("askr egress: no route named {name:?}"),
@@ -890,6 +969,8 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
     }
     let Some(key) = st.keys.get(i) else {
         count(|s| &s.refused);
+        tracing::warn!(route = %name, method = %method, path = %path,
+            "egress: no key for this route; not sent");
         return plain(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("askr egress: {name}: no key (see Askr's log)"),
@@ -909,6 +990,8 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
         Ok(u) => u,
         Err(_) => {
             count(|s| &s.refused);
+            tracing::warn!(route = %name, method = %method, path = %path,
+                "egress: not a valid path on the target");
             return plain(
                 StatusCode::BAD_REQUEST,
                 "askr egress: not a valid path".into(),
@@ -1024,6 +1107,12 @@ pub fn parse_method(s: &str) -> Result<Method, String> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(format!(
             "method {s:?}: a method name in capitals, like POST"
+        ));
+    }
+    if s == "TRACE" || s == "CONNECT" {
+        return Err(format!(
+            "method {s}: never forwarded — TRACE would echo the key back, CONNECT would \
+             tunnel past the route"
         ));
     }
     Method::from_bytes(s.as_bytes()).map_err(|_| format!("method {s:?} is not a method"))
@@ -1160,6 +1249,10 @@ mod tests {
             "x-forwarded-for",
             "forwarded",
             "connection",
+            // The method `methods` checked is the one the API runs.
+            "x-http-method-override",
+            "x-http-method",
+            "x-method-override",
         ] {
             assert!(dropped(&HeaderName::from_static(h)), "{h}");
         }
@@ -1192,9 +1285,25 @@ mod tests {
         assert!(read_key(&route("Bearer {secret}")).is_err());
         std::fs::write(&file, "a\r\nb").unwrap();
         assert!(read_key(&route("{secret}")).is_err());
+        // Bounded: a file far longer than a key is refused, not read whole.
+        std::fs::write(&file, "k".repeat(MAX_KEY as usize + 1)).unwrap();
+        let e = read_key(&route("{secret}")).unwrap_err();
+        assert!(e.contains("too long"), "{e}");
         std::fs::remove_file(&file).unwrap();
         let e = read_key(&route("{secret}")).unwrap_err();
         assert!(!e.contains("sk-"), "{e}");
+        // Only a regular file: a directory, or a FIFO nobody writes to — which a plain
+        // open would wait on for ever, and the proxy with it.
+        std::fs::create_dir(&file).unwrap();
+        assert!(read_key(&route("{secret}"))
+            .unwrap_err()
+            .contains("regular"));
+        std::fs::remove_dir(&file).unwrap();
+        let c = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_key(&route("{secret}"))
+            .unwrap_err()
+            .contains("regular"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1214,6 +1323,8 @@ mod tests {
         assert!(!path_allowed(&p, "v1/chat/completions/x%2F..%2F..%2Ffiles"));
         assert!(!path_allowed(&p, "v1/chat/completions/x%5c..%5cfiles"));
         assert!(!path_allowed(&p, "v1/chat/completions/x\\..\\files"));
+        // Encoded twice, for an API that decodes twice.
+        assert!(!path_allowed(&p, "v1/chat/completions/x%252F..%252Ffiles"));
         // `..` is turned away before this, by `split`, wherever it is.
         assert_eq!(split("/openai/v1/chat/..;/files"), None);
         assert_eq!(split("/openai/v1/chat/.%2E;x/files"), None);
@@ -1235,7 +1346,7 @@ mod tests {
             assert!(parse_path_prefix(bad).is_err(), "{bad}");
         }
         assert_eq!(parse_method("POST").unwrap(), Method::POST);
-        for bad in ["post", "", "PO ST", "P0ST"] {
+        for bad in ["post", "", "PO ST", "P0ST", "TRACE", "CONNECT"] {
             assert!(parse_method(bad).is_err(), "{bad}");
         }
     }

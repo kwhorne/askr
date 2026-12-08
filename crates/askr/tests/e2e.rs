@@ -4253,6 +4253,18 @@ rate = 3
     assert_eq!(via("/openai/v1/../../admin", &[]).status, 400);
     assert_eq!(via("/openai/v1/%2e%2e/x", &[]).status, 400);
     assert_eq!(via("/stripe/v1/charges", &[]).status, 404);
+    // TRACE would echo the key back: never forwarded, on any route.
+    let r = request_with_body(egress_port, "TRACE", "/openai/v1/x", &[], "");
+    assert_eq!(r.status, 405, "{}", r.body);
+    assert!(!r.body.contains("sk-egress"), "{}", r.body);
+    // The method the API runs is the one sent, not one a header asks for.
+    let r = via("/openai/v1/x", &[("X-HTTP-Method-Override", "DELETE")]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        !r.body.to_ascii_lowercase().contains("method-override"),
+        "{}",
+        r.body
+    );
 
     // A route with limits: one method, one path and what lies below it, a rate.
     let r = request_with_body(egress_port, "GET", "/narrow/v1/chat/x", &[], "");
@@ -4261,6 +4273,7 @@ rate = 3
     assert_eq!(via("/narrow/v1/files", &[]).status, 403);
     assert_eq!(via("/narrow/v1/chatter", &[]).status, 403);
     assert_eq!(via("/narrow/v1/chat/x%2F..%2F..%2Ffiles", &[]).status, 403);
+    assert_eq!(via("/narrow/v1/chat/x%252F..%252Ffiles", &[]).status, 403);
     for _ in 0..3 {
         assert_eq!(via("/narrow/v1/chat/completions", &[]).status, 200);
     }
@@ -4292,7 +4305,7 @@ rate = 3
     let narrow = &st["egress"][1];
     assert_eq!(narrow["name"], "narrow", "{st}");
     assert_eq!(narrow["forwarded"], 3, "{st}");
-    assert_eq!(narrow["refused"], 4, "{st}");
+    assert_eq!(narrow["refused"], 5, "{st}");
     assert_eq!(narrow["limited"], 1, "{st}");
 
     // PHP can't read the key file where Landlock can hide it — even from a worker that
