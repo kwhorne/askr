@@ -73,7 +73,7 @@ queue   = 1
 | `sandbox_hide` | `[]` | Linux: paths it may not read, e.g. `["/home", "/root"]`, and other processes' `/proc` entries. Its build and `.env` stay readable. |
 | `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. |
 | `sandbox_required` | `false` | Don't start it unless the kernel enforces all of the sandbox. |
-| `log_prefix` | `true` | Start each line it writes with the process that wrote it: `shop.test web[4242] \| …`. `false` passes its output on as it is. See **Output** below. |
+| `log_prefix` | `false` | `true` starts each line it writes with the process that wrote it: `shop.test web[4242] \| …`. See **Output** below. |
 
 `upstream_timeout` and `upstream_retry` apply as they do to `upstream`. `upstream` and `app`
 can't both be set on the same server or site. `--cow` can't run applications.
@@ -159,7 +159,8 @@ and Askr waits for all of them. On Linux the processes Askr started also get SIG
 Askr itself is killed; what those started gets it only if they pass it on.
 
 **Output.** The application's stdout and stderr go where Askr's go (the journal, under
-systemd), each line starting with the site, the process and its pid:
+systemd), as they are. With `log_prefix = true`, each line starts with the site, the
+process and its pid:
 
 ```text
 shop.test release[4238] | a line `migrate --force` wrote
@@ -174,9 +175,9 @@ mix; one longer than 64 KiB is split, each piece with the prefix. What a process
 writes through it too, under its pid. Askr passes the lines on, so if Askr itself is
 killed (SIGKILL, out of memory), what the application writes after that is lost.
 
-`log_prefix = false` hands the processes Askr's stdout and stderr as they are, for a log
-shipper that reads one JSON object per line. Askr then can't tell which process wrote a
-line.
+Without it, which the default is so that a log shipper reading one JSON object per line
+keeps working, the processes write to Askr's stdout and stderr themselves, and nothing
+says which of them wrote a line.
 
 Each process runs in its own process group, so Ctrl+C in a terminal reaches Askr, which
 then stops the application in order.
@@ -334,8 +335,8 @@ Checked end to end with `laravel-rust` 0.1.4 and `pusher-js` 8.6:
 - an unknown key gets Pusher's error `4001`.
 
 Presence channels list their members and announce who joins and leaves (see
-[Features](FEATURES.md#presence-channels)). Limits: channel names up to 200 bytes, and
-Pusher's 10 KB of event data (see [Features](FEATURES.md#limits)).
+[Features](FEATURES.md#presence-channels)). Limits: Pusher's 164-byte channel names
+(Askr's ring takes 200, for SSE), and Pusher's 10 KB of event data (see [Features](FEATURES.md#limits)).
 
 ## Differences from running the binary directly
 

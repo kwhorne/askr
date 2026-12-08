@@ -131,6 +131,44 @@ it means we added something that isn't additive.
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
 
+### To 1.11.0
+
+**Nothing to change.** Almost every new key does nothing until you set it:
+- `output_guard`
+- the sandbox for applications (`sandbox_write`, `sandbox_connect`, `sandbox_hide`,
+  `sandbox_required`)
+- `sandbox_hide` for the workers
+- `[egress]`
+- `[worker] cow`
+- `log_prefix`
+
+The exception is `health_interval`, below.
+
+What you may notice:
+
+- **An application Askr runs is replaced if it hangs.** This applies to a `[server.app]`
+  / `[site.app]` from 1.10, even with no change to its config. It is replaced when it
+  answers neither `/up` (checked every 10 s) nor any request for 3 checks in a row. A
+  working application, busy or not, is left alone. To keep 1.10's behaviour, set
+  `health_interval = 0`.
+- **What an application's processes start now stops with them.** Askr signals the whole
+  process group of its server, `queue:work`, `schedule:work` and `release` commands. A
+  process that must outlive them has to leave the group (`setsid`, or a daemon).
+- **`POST /api/reload` with a query is `400`**, unless the query is `app=NAME`, which
+  deploys that one application. A script that adds a cache-busting query string gets an
+  error instead of a reload. Without a query, it reloads everything as before.
+- **Presence channels list their members.** `here`, `joining` and `leaving` in Echo now
+  fire. A presence subscription without a `user_id`, or over Pusher's limits, gets a
+  `subscription_error` (see [Features](FEATURES.md#presence-channels)).
+- **Broadcast events up to Pusher's 10 KB** go through, with channel names up to 200 bytes
+  (164 for a Pusher subscription, Pusher's own limit). Events that got a `413` before are
+  now delivered.
+- **On Linux, the workers stop when the master is killed** (`SIGKILL`, the OOM killer).
+  They used to keep serving the old release with nothing to stop them.
+- **Compression of `upstream` responses.** Large ones are compressed as they stream, at
+  any size, instead of only up to 8 MiB. gzip now uses the zlib-rs backend, so the
+  compressed bytes differ from 1.10's; what they decompress to does not.
+
 ### To 1.10.1
 
 **Nothing to change. Upgrade if you broadcast through Askr** (SSE or Pusher): an event

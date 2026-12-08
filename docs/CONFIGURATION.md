@@ -56,7 +56,7 @@ warning that names it and the key it was probably meant to be — at startup and
 | `sandbox` | bool | `false` | Linux hardening: seccomp no-exec. See [Sandbox](SANDBOX.md). |
 | `sandbox_write` | path[] | `[]` | Landlock: writes allowed only under these paths (enables the FS restriction). |
 | `sandbox_required` | bool | `false` | Refuse to serve if the sandbox doesn't fully apply. Needs `sandbox_write`. |
-| `sandbox_hide` | path[] | `[]` | Landlock: the workers can't read under these paths, e.g. `["/home", "/root"]`, nor other processes' `/proc` entries. What they need stays readable. See [Sandbox](SANDBOX.md#hide-what-the-application-has-no-business-reading). |
+| `sandbox_hide` | path[] | `[]` | Landlock: the workers can't read under these paths, e.g. `["/home", "/root"]`, nor other processes' `/proc` entries. What they need stays readable. Turns on `sandbox` (seccomp no-exec) as well. See [Sandbox](SANDBOX.md#hide-what-the-application-has-no-business-reading). |
 | `output_guard` | bool | `false` | Withhold a response that carries one of the application's secrets (`APP_KEY`, `*_PASSWORD`, `*_SECRET`, … from the environment and `.env`) or the canary Askr plants. See [Output guard](OUTPUT-GUARD.md). |
 | `output_guard_env` | string[] | `[]` | More variables to guard, e.g. `["OPENAI_API_KEY"]`. Needs `output_guard`. |
 | `output_guard_patterns` | bool | `false` | Also withhold well-known key shapes (`sk_live_…`, PEM private keys, …). Needs `output_guard`. |

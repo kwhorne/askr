@@ -532,8 +532,9 @@ Verified with `pusher-js` 8.6: the member list, `me`, `member_added`, and
 The shared-memory broadcast ring holds channel names up to 200 bytes and events (name and
 data, as JSON) up to about 16 KB: Pusher's 10 KB of `data`, JSON-escaped once more inside
 the event, fits with room to spare. A trigger over either is refused with `413`, so the
-application's broadcast fails visibly. Presence channel names are held to the same 200
-bytes. The ring is 1,024 slots of 16 KB in shared memory, taken a page at a time as it is
+application's broadcast fails visibly. A Pusher client subscribes to a channel name of up
+to 164 bytes, Pusher's own limit; an event on a longer one reaches only SSE subscribers.
+The ring is 1,024 slots of 16 KB in shared memory, taken a page at a time as it is
 written: about 4 MB while the events are small.
 
 ## 4. `askr_defer()` — work after the response is sent
@@ -733,6 +734,14 @@ See [Auto-TLS](AUTOTLS.md).
 `execve`/`ptrace` return `EPERM` (no shell from an RCE), and `--sandbox-write
 <dir>` adds Landlock so the worker can read everywhere but **write only** under
 the allowlist (no webshell into the docroot). See [Sandbox](SANDBOX.md).
+
+Since 1.11:
+- `sandbox_hide` keeps the workers from reading other users' files and other processes'
+  `/proc` entries.
+- The same Landlock rules apply to the applications Askr runs (`[site.app]`).
+- The [output guard](OUTPUT-GUARD.md) withholds a response that carries one of the
+  application's secrets.
+- The [egress proxy](EGRESS.md) adds API keys to outgoing calls, so PHP never holds them.
 
 ## 13. Traffic shadowing for deploy validation
 

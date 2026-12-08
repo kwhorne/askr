@@ -6014,17 +6014,16 @@ listen = "127.0.0.1:{ADMIN}"
     );
 }
 
-/// `[worker] cow` runs the CoW template from a config file, and the template, as the
-/// master would, removes the presence members of a worker that was killed.
-/// Every line an application writes says which of its processes wrote it; a line too long
-/// to pass on whole is split, each piece saying so too. `log_prefix = false` leaves it be.
+/// With `log_prefix = true`, every line an application writes says which of its processes
+/// wrote it, and a line too long to pass on whole is split, each piece saying so too. By
+/// default its output is passed on as it is, as before the key existed.
 #[test]
 fn an_apps_output_says_which_process_wrote_it() {
     if !have_python() {
         eprintln!("skipped: needs python3 for the stand-in application");
         return;
     }
-    for prefixed in [true, false] {
+    for prefixed in [Some(true), None] {
         let dir = unique_dir("app-log");
         let app = dir.join("app");
         let log = dir.join("fake.log");
@@ -6043,11 +6042,17 @@ workers = "1"
 command = "fake-app"
 release = ["migrate"]
 queue = 1
-log_prefix = {PREFIX}
-env = { FAKE_LOG = "{LOG}" }
+{PREFIX}env = { FAKE_LOG = "{LOG}" }
 "#
             .replace("{LOG}", log.to_str().unwrap())
-            .replace("{PREFIX}", &prefixed.to_string()),
+            .replace(
+                "{PREFIX}",
+                if prefixed.is_some() {
+                    "log_prefix = true\n"
+                } else {
+                    ""
+                },
+            ),
         );
         let pid = pid_in(&get(s.port, "/").body);
         assert!(pid > 0);
@@ -6058,7 +6063,7 @@ env = { FAKE_LOG = "{LOG}" }
         let lines: Vec<&str> = out.lines().collect();
         let has = |want: &str| lines.contains(&want);
         let starts = |want: &str| lines.iter().any(|l| l.starts_with(want));
-        if prefixed {
+        if prefixed.is_some() {
             let web = format!("server web[{pid}] | ");
             assert!(has(&format!("{web}said serve out")), "{out}");
             assert!(has(&format!("{web}said serve err")), "{out}");
@@ -6095,6 +6100,8 @@ env = { FAKE_LOG = "{LOG}" }
     }
 }
 
+/// `[worker] cow` runs the CoW template from a config file, and the template, as the
+/// master would, removes the presence members of a worker that was killed.
 #[test]
 fn a_cow_template_sweeps_the_members_of_a_dead_worker() {
     let worker = "<?php\naskr_cow_ready();\nwhile (askr_handle_request(function (array $r): int { echo 'cow'; return 200; })) {}\n";

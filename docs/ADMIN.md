@@ -107,6 +107,11 @@ curl -H "Authorization: Bearer $ASKR_ADMIN_TOKEN" http://host:9000/api/status
 | `warnings` | Lanes that are in trouble, named, with the numbers behind the call. Empty when nothing is wrong — see below. |
 | `state_bleed` | Application state a worker's state-bleed detector found still growing between requests: `{key, app, from, to, reports, first_seen_secs, last_seen_secs}` per key, most-reported first. Empty when nothing was found or no detector runs — see [Worker mode](WORKER_MODE.md#in-production-paranoid_sample). `state_bleed_dropped` counts findings past the table's 64 keys. |
 | `verify` | The last verified reload (`[reload] verify`): `state` (`idle`, `replaying`, `done`), `recorded`, `replayed`, `identical`, `changed`, `flaky`, `regressed`, and `regressions` (`{url, before, after}`). Absent when verification is off. See [Deployment](DEPLOYMENT.md#verified-reloads). |
+| `rollout` | The rolling reload: `idle`, `rolling`, `ok`, `aborted` or `inconclusive`. |
+| `apps` | Each application Askr runs (`[server.app]` / `[site.app]`): `{name, state, pid, port, generation, uptime_secs, restarts, hangs, deploying, queue_workers, scheduler, last_error}`, and `sandbox` when it has one. Absent when there are none. See [Laravel Rust](LARAVEL-RUST.md#let-askr-run-it). |
+| `sandbox` | What the workers got: `{configured, required, workers, seccomp, landlock, landlock_abi}`, and `hidden` with `sandbox_hide`. See [Sandbox](SANDBOX.md). |
+| `output_guard` | `{secrets, withheld, canary, unscanned}`. Absent when the guard is off. See [Output guard](OUTPUT-GUARD.md). |
+| `egress` | Per route: `{name, target, forwarded, failed, refused, limited, …}`. Absent without `[egress]`. See [Egress](EGRESS.md). |
 | `pids` | Live worker PIDs. |
 
 #### Queue liveness and `warnings`
