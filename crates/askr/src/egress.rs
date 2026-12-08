@@ -320,11 +320,13 @@ fn spawn(settings: &Arc<Settings>) -> std::io::Result<i32> {
 }
 
 /// The master's signal handlers are no business of this process's — its SIGHUP handler
-/// would roll the workers from here — and nobody should read its memory.
+/// would roll the workers from here — and nobody should read its memory. SIGHUP is
+/// ignored until `serve` takes it over: the default would end the proxy, and a reload
+/// right after a start used to.
 fn child_setup() {
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
         #[cfg(target_os = "linux")]
         {
@@ -381,7 +383,35 @@ pub fn preflight(s: &Settings) -> anyhow::Result<()> {
         tracing::info!(route = %r.name, target = %r.target, url = %format!("{}/{}", s.listen, r.name),
             "egress route");
     }
+    let _ = ROOTS.set(roots(s)?);
     Ok(())
+}
+
+/// The roots the proxy trusts for `https` targets, read here in the master before the
+/// first fork. Not in the proxy: on macOS the system's roots come from the Security
+/// framework, which aborts a process forked from a multi-threaded one, and the master
+/// is that by the time it restarts a proxy that died. The roots are public; no key is
+/// read here.
+static ROOTS: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
+
+fn roots(s: &Settings) -> anyhow::Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for e in &native.errors {
+        tracing::warn!(error = %e, "egress: a system root certificate could not be loaded");
+    }
+    roots.add_parsable_certificates(native.certs);
+    if let Some(f) = &s.ca_file {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let pem = std::fs::read(f)
+            .map_err(|e| anyhow::anyhow!("[egress] ca_file {}: {e}", f.display()))?;
+        for c in CertificateDer::pem_slice_iter(&pem) {
+            roots
+                .add(c.map_err(|e| anyhow::anyhow!("[egress] ca_file {}: {e}", f.display()))?)
+                .map_err(|e| anyhow::anyhow!("[egress] ca_file {}: {e}", f.display()))?;
+        }
+    }
+    Ok(roots)
 }
 
 /// The paths a worker must not read: the key files.
@@ -502,20 +532,11 @@ type Client = hyper_util::client::legacy::Client<
     Incoming,
 >;
 
-fn client(s: &Settings) -> anyhow::Result<Client> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for e in &native.errors {
-        tracing::warn!(error = %e, "egress: a system root certificate could not be loaded");
-    }
-    roots.add_parsable_certificates(native.certs);
-    if let Some(f) = &s.ca_file {
-        use rustls::pki_types::{pem::PemObject, CertificateDer};
-        let pem = std::fs::read(f).map_err(|e| anyhow::anyhow!("ca_file {}: {e}", f.display()))?;
-        for c in CertificateDer::pem_slice_iter(&pem) {
-            roots.add(c?)?;
-        }
-    }
+fn client() -> anyhow::Result<Client> {
+    let roots = ROOTS
+        .get()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the root certificates were not loaded before the fork"))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -576,9 +597,15 @@ impl Bucket {
 }
 
 async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
+    // SIGHUP through a pipe made here, not tokio's: tokio's is one per process, made the
+    // first time the master builds a runtime, and a proxy forked after that shares it
+    // with the master, which can take the wake-up (see `crate::term`); a rotated key was
+    // then not read. Before the keys, so a SIGHUP ignored until now (`child_setup`)
+    // cannot have missed a key that changed: the load below reads it.
+    let mut hup = crate::term::Term::hangup()?;
     let state = Arc::new(State {
         keys: Keys::load(&settings),
-        client: client(&settings)?,
+        client: client()?,
         buckets: settings
             .routes
             .iter()
@@ -591,9 +618,9 @@ async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
     });
     {
         let state = state.clone();
-        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::spawn(async move {
-            while hup.recv().await.is_some() {
+            loop {
+                hup.recv().await;
                 state.keys.reload(&state.settings);
                 tracing::info!("egress: key files read again");
             }

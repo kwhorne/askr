@@ -4084,7 +4084,8 @@ fn config_file_with_conflicting_flags_is_refused() {
 /// The egress proxy: a request to `/{route}/…` reaches the route's target and nothing
 /// else, with the key from its file in place of whatever the client sent, and without the
 /// client's cookies or origin. A rotated key is read again on reload; a missing one is a
-/// 503. On Linux, PHP cannot read the key file.
+/// 503. On Linux, PHP cannot read the key file. A proxy that dies is started again and
+/// still hears reloads.
 #[test]
 fn the_egress_proxy_adds_a_key_php_cannot_read() {
     let echo = EchoUpstream::start(free_port());
@@ -4251,6 +4252,55 @@ rate = 3
     if cfg!(target_os = "linux") {
         assert_eq!(r.body, "unreadable", "{}", s.log_contents());
     }
+
+    // A proxy that dies is started again, and the new one reads a rotated key on reload.
+    // It is forked from a master that has threads and runtimes by now: on macOS it used
+    // to abort as it loaded the system's roots, every time; and it shared tokio's signal
+    // pipe with the master, which could take its SIGHUP.
+    let proxies = || {
+        s.log_contents()
+            .lines()
+            .filter(|l| l.contains("egress proxy started"))
+            .filter_map(|l| {
+                // The log may be coloured: drop the escape sequences first.
+                let mut plain = String::new();
+                let mut chars = l.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\x1b' {
+                        chars.by_ref().find(|c| c.is_ascii_alphabetic());
+                    } else {
+                        plain.push(c);
+                    }
+                }
+                plain
+                    .split("pid=")
+                    .nth(1)?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect::<Vec<i32>>()
+    };
+    let first = *proxies().last().unwrap();
+    unsafe { libc::kill(first, libc::SIGKILL) };
+    wait_for("a new proxy", Duration::from_secs(10), || {
+        proxies().len() >= 2
+            && via("/openai/v1/x", &[])
+                .body
+                .contains("sk-egress-test-third")
+    });
+    std::fs::write(&key, "sk-egress-test-fourth").unwrap();
+    s.signal(libc::SIGHUP);
+    wait_for(
+        "the new proxy to read the key again",
+        Duration::from_secs(5),
+        || {
+            via("/openai/v1/x", &[])
+                .body
+                .contains("sk-egress-test-fourth")
+        },
+    );
     let _ = std::fs::remove_dir_all(&keys);
 }
 
