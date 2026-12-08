@@ -82,6 +82,16 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Changed
 
+- **Cheaper compression and output guard**, measured with a Laravel Rust 0.2 app behind
+  `[server.app]` on Linux. Askr's CPU per request:
+  - **Brotli:** small responses take about half as long (4 KB of JSON: ~150 → ~80 µs).
+    The encoder is the same, called through its streaming writer.
+  - **gzip:** about 30 % less CPU (200 KB: ~1.2 → ~0.85 ms). It now uses the zlib-rs
+    backend, which is still pure Rust.
+  - **Output guard:** scanning a body that holds no secret costs about a quarter of what
+    it did (200 KB: ~530 → ~140 µs). A SIMD pass finds where the first needle starts.
+    Before, the automaton's own prefilter matched nearly everywhere in JSON when there
+    were only a few needles that start with common letters.
 - **Broadcast events up to Pusher's 10 KB.** The shared-memory ring held channel names up
   to 64 bytes and events up to 3 KB, so an ordinary Laravel broadcast — a model with a few
   relations, or a long model channel name — was refused with `413`. Its slots are now
