@@ -38,6 +38,12 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   "unix:…"`). It was created with the process umask and `chmod 600` after. It is now
   created under a umask that leaves it to its owner.
 
+- **A rotated key lingered in the egress proxy's freed memory.** The proxy now wipes the
+  copies of a key it makes: the file's contents at once, and the header's bytes when the
+  last request that carries them is done. Copies in hyper's and rustls's buffers, and
+  the one kept to search answers, are not wiped; see
+  [docs/EGRESS.md](docs/EGRESS.md#what-it-relies-on).
+
 These were reported in a review of 1.11.0. Each fix has a test that fails without it,
 except the socket's: that window can't be hit on purpose in a test.
 

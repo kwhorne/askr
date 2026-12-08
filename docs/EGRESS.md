@@ -221,6 +221,12 @@ The key has to be somewhere PHP can't reach.
   [sandboxed worker](SANDBOX.md#seccomp--no-new-processes): it cannot `execve`, trace
   another process, read its memory or take its file descriptors. A flaw in how it reads
   an API's answer can't become a program run with the keys.
+- **Keys wiped when let go.** The proxy wipes the copies of a key it makes: the file's
+  contents as soon as the header is built, and the header's own bytes once the last
+  request that carries it is done, so after a rotation the old key doesn't linger in
+  freed memory. Copies in hyper's and rustls's write buffers, and the one the proxy keeps
+  to look for the key in answers, are not wiped. Together with *Not dumpable*, this
+  narrows what a memory read could find; it is not a guarantee.
 - **A socket only Askr's user can open.** With `listen = "unix:…"`, the socket is created
   under a umask that leaves it to its owner, so there is no moment in which another user
   could connect before it is `chmod 600`.
