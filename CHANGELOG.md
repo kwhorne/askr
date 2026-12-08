@@ -7,6 +7,11 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Added
 
+- **Application output says which process wrote it.** Each line an application Askr
+  runs writes — its server, `queue:work`, `schedule:work` and `release` commands — starts
+  with the site, the process and its pid (`shop.test web[4242] | …`), on stdout or stderr
+  as written. `log_prefix = false` under `[server.app]` / `[site.app]` passes it on as
+  it is. See [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#let-askr-run-it).
 - **`[worker] cow`**: the CoW template from a config file. It was `--cow` alone, and
   `--config` refuses other flags, so a configured server could not run it.
 - **Output guard** (`[server] output_guard = true`, `--output-guard`). A response that

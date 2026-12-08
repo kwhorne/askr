@@ -142,6 +142,11 @@ pub struct AppSpec {
     /// Do not start the application unless the kernel enforces all of the sandbox.
     #[serde(default)]
     pub sandbox_required: bool,
+    /// Start each line the application writes with the process it came from, e.g.
+    /// `shop.test web[4242] | ` (default true). `false` hands it Askr's stdout and stderr
+    /// as they are, for a log shipper that reads JSON lines.
+    #[serde(default)]
+    pub log_prefix: Option<bool>,
 }
 
 /// `upstream = "127.0.0.1:8000"`, or several to spread over and fail over between:
@@ -281,6 +286,7 @@ fn resolve_backend(
         drain: std::time::Duration::from_secs(drain),
         health,
         sandbox,
+        log_prefix: spec.log_prefix.unwrap_or(true),
     });
     Ok(Some(std::sync::Arc::new(up)))
 }

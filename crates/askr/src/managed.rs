@@ -97,6 +97,8 @@ pub struct App {
     pub health: Option<Health>,
     /// `sandbox_write` / `sandbox_connect`: Landlock for every process of it.
     pub sandbox: Option<crate::sandbox::ChildSandbox>,
+    /// Each line of its output starts with `{name} {role}[{pid}] | `; see [`relay`].
+    pub log_prefix: bool,
 }
 
 // --- the port table, shared with the web workers --------------------------------------
@@ -1162,13 +1164,82 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
             });
         }
     }
-    let child = c.spawn()?;
+    if app.log_prefix {
+        c.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+    }
+    let mut child = c.spawn()?;
     drop(ruleset);
     let pid = child.id() as i32;
+    if let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) {
+        let prefix = format!("{} {}[{pid}] | ", app.name, role(args, port));
+        let relayed = relay(out, prefix.clone(), false).and_then(|_| relay(err, prefix, true));
+        if let Err(e) = relayed {
+            // Nobody would read what it writes: it would block on a full pipe, or die of
+            // SIGPIPE at its first line. Gone now, and the caller retries as for any
+            // process that could not start.
+            signal_group(pid, libc::SIGKILL);
+            return Err(e);
+        }
+    }
     track(pid);
-    // The master's waitpid loop reaps it; the handle owns nothing that needs closing.
+    // The master's waitpid loop reaps it; the handle owns nothing else that needs closing.
     drop(child);
     Ok(pid)
+}
+
+/// What a process of the application is, for its log lines.
+fn role(args: &[String], port: Option<u16>) -> &'static str {
+    match (port, args.first().map(String::as_str)) {
+        (Some(_), _) => "web",
+        (None, Some("queue:work")) => "queue",
+        (None, Some("schedule:work")) => "schedule",
+        _ => "release",
+    }
+}
+
+/// The longest line passed on whole: a longer one is split, each piece with the prefix.
+const LINE_MAX: usize = 64 * 1024;
+
+/// Copies `src` — one of a process's stdout or stderr — to the master's, `prefix` before
+/// each line, on a thread of its own until the last process holding it has closed it.
+/// A line is one write, so lines of different processes never interleave. What cannot be
+/// written (Askr's own stdout gone) is dropped, and reading goes on, so the application
+/// never blocks on its output.
+fn relay(
+    src: impl std::io::Read + Send + 'static,
+    prefix: String,
+    err: bool,
+) -> std::io::Result<()> {
+    use std::io::{BufRead, Read, Write};
+    std::thread::Builder::new()
+        .name("askr-app-log".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut src = std::io::BufReader::new(src);
+            let mut line = Vec::with_capacity(256);
+            loop {
+                line.clear();
+                line.extend_from_slice(prefix.as_bytes());
+                match (&mut src)
+                    .take(LINE_MAX as u64)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                if line.last() != Some(&b'\n') {
+                    line.push(b'\n');
+                }
+                let _ = if err {
+                    std::io::stderr().lock().write_all(&line)
+                } else {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(&line).and_then(|_| out.flush())
+                };
+            }
+        })
+        .map(drop)
 }
 
 /// The Landlock ruleset for one of `app`'s processes in `dir`: `None` when it has no
