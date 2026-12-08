@@ -3,6 +3,51 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Security
+
+- **A database URL's password was not guarded** (output guard). `DATABASE_URL`,
+  `DB_URL`, `REDIS_URL`, `MAIL_URL` and other `*_URL`, `*_URI` and `*_DSN` variables were
+  not secrets by name, so an error message that quoted one went out, though the guard
+  claimed to catch exactly that. The password in such a URL
+  (`scheme://user:password@host/…`) is now guarded, as written and percent-decoded. The
+  rest of the URL is not, so `APP_URL` and other URLs without a password are left alone.
+  Laravel Rust applications are usually configured this way.
+- **A site's `.env` value was not guarded when Askr's environment had the same name**
+  (output guard). With several sites, a `DB_PASSWORD` in Askr's own environment hid every
+  site's own `DB_PASSWORD` from the guard. Both values are now guarded.
+- **An API that answered with the route's key handed it to PHP** (egress proxy). An
+  endpoint that echoes the request, or an error that quotes the key, passed it through
+  to the application, which is what the proxy exists to prevent. The answer's headers and
+  body are now searched for the route's key. In a header it is a `502`; in the body the
+  answer stops before the key. The proxy asks for an uncompressed answer so the body can
+  be searched, and refuses one compressed all the same. See
+  [docs/EGRESS.md](docs/EGRESS.md#what-happens-to-a-request).
+- **The egress proxy ran without seccomp** (Linux). It now runs under the filter a
+  sandboxed worker has. It cannot start a program, trace another process or read its
+  memory, so a flaw in reading an API's answer can't become a program run with the keys.
+- **`pidfd_getfd` was not blocked by the sandbox's seccomp filter** (Linux 5.6+). It takes
+  a file descriptor out of another process. `ptrace` was blocked, but a sandboxed worker
+  could still take a descriptor (a client's connection, a listening socket) from another
+  process of its user that the kernel lets it trace: another worker or the master, where
+  `kernel.yama.ptrace_scope` is 0. The egress proxy is not dumpable, so its descriptors
+  were out of reach. `pidfd_getfd` now returns `EPERM` with `execve`, `ptrace` and
+  `process_vm_*`.
+- **The egress proxy's Unix socket was open to other users for an instant** (`listen =
+  "unix:…"`). It was created with the process umask and `chmod 600` after. It is now
+  created under a umask that leaves it to its owner.
+
+These were reported in a review of 1.11.0. Each fix has a test that fails without it,
+except the socket's: that window can't be hit on purpose in a test.
+
+### Fixed
+
+- **`output_guard_patterns` could fail a clean streamed response.** A key's prefix inside
+  an identifier (`foo_sk_live_…`) is not a key, but when the stream's chunks fell so that
+  the byte before the prefix had already been sent and dropped, the guard could not tell,
+  and cut the response off. It now remembers that byte.
+
 ## 1.11.0 — 2026-12-08
 
 Askr runs Laravel Rust applications as well as it runs PHP, and keeps their secrets in.

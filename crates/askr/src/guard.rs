@@ -57,6 +57,15 @@ pub struct Hit {
     pub canary: bool,
 }
 
+const PUBLIC: [&str; 6] = [
+    "VITE_",
+    "MIX_",
+    "NEXT_PUBLIC_",
+    "NUXT_PUBLIC_",
+    "REACT_APP_",
+    "PUBLIC_",
+];
+
 /// Is a variable with this name a secret by its name alone?
 ///
 /// Deliberately narrow. `*_KEY`, `*_API_KEY` and `*_TOKEN` are left out because some are
@@ -64,14 +73,6 @@ pub struct Hit {
 /// key, `PUSHER_APP_KEY`), and a guard that 500s every page gets turned off. Those go in
 /// `output_guard_env` by name.
 pub fn secret_name(name: &str) -> bool {
-    const PUBLIC: [&str; 6] = [
-        "VITE_",
-        "MIX_",
-        "NEXT_PUBLIC_",
-        "NUXT_PUBLIC_",
-        "REACT_APP_",
-        "PUBLIC_",
-    ];
     if PUBLIC.iter().any(|p| name.starts_with(p)) {
         return false;
     }
@@ -86,9 +87,63 @@ pub fn secret_name(name: &str) -> bool {
         || name.ends_with("_PRIVATE_KEY")
 }
 
+/// Is this a variable that holds a URL or DSN (`DATABASE_URL`, `REDIS_URL`, `MAIL_URL`,
+/// `MONGODB_URI`, `SENTRY_DSN`)? Only the password in it is a secret: the rest is a host
+/// name, and `APP_URL` is printed on every page.
+fn url_name(name: &str) -> bool {
+    !PUBLIC.iter().any(|p| name.starts_with(p))
+        && (name.ends_with("_URL") || name.ends_with("_URI") || name.ends_with("_DSN"))
+}
+
+/// The password in `scheme://user:password@host/…`, if there is one. Read the way PHP's
+/// `parse_url` and the URL standard read it: the host part ends at the first `/`, `?` or
+/// `#`, and the last `@` in it ends the password, which may hold `@` and `:` unencoded.
+fn url_password(value: &str) -> Option<&str> {
+    let rest = &value[value.find("://")? + 3..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let userinfo = &authority[..authority.rfind('@')?];
+    let (_, password) = userinfo.split_once(':')?;
+    Some(password).filter(|p| !p.is_empty())
+}
+
+/// `%XX` decoded, as the driver that reads the URL sees the password; `None` when there
+/// is nothing to decode or the result is not text.
+fn percent_decoded(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).and_then(|c| hex(*c)),
+            b.get(i + 2).and_then(|c| hex(*c)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok().filter(|d| d != v)
+}
+
 /// The values one variable holds that are worth guarding: `APP_KEY` also without its
-/// `base64:` prefix, `APP_PREVIOUS_KEYS` each of its comma-separated keys.
+/// `base64:` prefix, `APP_PREVIOUS_KEYS` each of its comma-separated keys, a URL's or
+/// DSN's password as written and decoded — and nothing of a URL without one.
 fn values_of(name: &str, value: &str) -> Vec<String> {
+    if url_name(name) {
+        let Some(p) = url_password(value.trim()) else {
+            return Vec::new();
+        };
+        let mut out = vec![p.to_string()];
+        out.extend(percent_decoded(p));
+        return out;
+    }
     let parts: Vec<&str> = if name == "APP_PREVIOUS_KEYS" {
         value.split(',').map(str::trim).collect()
     } else {
@@ -316,12 +371,13 @@ impl Guard {
     /// The first thing in `hay` that must not leave. A pattern whose tail runs past the
     /// end of `hay` does not count: in a whole body it was not a key.
     pub fn scan(&self, hay: &[u8]) -> Option<Hit> {
-        self.scan_inner(hay).0
+        self.scan_inner(hay, None).0
     }
 
     /// The first hit, else where the first pattern starts that needs bytes `hay` does not
-    /// have yet.
-    fn scan_inner(&self, hay: &[u8]) -> (Option<Hit>, Option<usize>) {
+    /// have yet. `before` is the byte that came just before `hay`, when a stream has
+    /// dropped it: whether a pattern at the very start begins a word depends on it.
+    fn scan_inner(&self, hay: &[u8], before: Option<u8>) -> (Option<Hit>, Option<usize>) {
         // No needle starts before the leftmost match, so the overlapping search, which
         // reports every match, starts there.
         let start = match &self.first {
@@ -354,7 +410,7 @@ impl Guard {
                         None,
                     )
                 }
-                Label::Pattern(p) => match judge(p, hay, m.start(), m.end()) {
+                Label::Pattern(p) => match judge(p, hay, m.start(), m.end(), before) {
                     Verdict::Hit => {
                         return (
                             Some(Hit {
@@ -403,8 +459,13 @@ impl Guard {
 
 /// Is the pattern match at `start..end` a key? It must not continue a word, and the
 /// bytes after its prefix must be enough of the right kind.
-fn judge(p: &Pattern, hay: &[u8], start: usize, end: usize) -> Verdict {
-    if start > 0 && token_char(hay[start - 1]) && p.min > 0 {
+fn judge(p: &Pattern, hay: &[u8], start: usize, end: usize, before: Option<u8>) -> Verdict {
+    let prev = if start > 0 {
+        Some(hay[start - 1])
+    } else {
+        before
+    };
+    if prev.is_some_and(token_char) && p.min > 0 {
         return Verdict::No;
     }
     let run = hay[end..]
@@ -430,6 +491,10 @@ pub struct Stream {
     tail: Vec<u8>,
     /// How many bytes at the end of `tail` are not sent yet.
     held: usize,
+    /// The byte before `tail`, dropped with what came before it. A key's prefix right
+    /// after it is inside a word (`foo_sk_live_…`) only if that byte says so; without it,
+    /// a cut that fell between `_` and `sk_live_` made an identifier look like a key.
+    before: Option<u8>,
 }
 
 impl Stream {
@@ -438,7 +503,7 @@ impl Stream {
         let mut window = std::mem::take(&mut self.tail);
         let sent = window.len() - self.held;
         window.extend_from_slice(chunk);
-        let (hit, incomplete) = g.scan_inner(&window);
+        let (hit, incomplete) = g.scan_inner(&window, self.before);
         if let Some(hit) = hit {
             return Err(hit);
         }
@@ -457,7 +522,11 @@ impl Stream {
         // Keep enough to complete anything that started near the end. A value found
         // again in the next window would already have been reported in this one.
         let keep = window.len().min(g.carry.max(self.held));
-        window.drain(..window.len() - keep);
+        let cut = window.len() - keep;
+        if cut > 0 {
+            self.before = Some(window[cut - 1]);
+        }
+        window.drain(..cut);
         self.tail = window;
         Ok(out)
     }
@@ -561,10 +630,14 @@ pub fn collect(settings: &Settings, sources: &Sources) -> (Vec<(String, String)>
         if value.is_empty() || settings.canary == name {
             return;
         }
-        if !(secret_name(name) || settings.env.iter().any(|n| n == name)) {
+        if !(secret_name(name) || url_name(name) || settings.env.iter().any(|n| n == name)) {
             return;
         }
-        if values_of(name, value).iter().all(|v| v.len() < MIN_LEN) {
+        let values = values_of(name, value);
+        if values.is_empty() {
+            return;
+        }
+        if values.iter().all(|v| v.len() < MIN_LEN) {
             if !short.iter().any(|s| s == name) {
                 short.push(name.to_string());
             }
@@ -577,12 +650,13 @@ pub fn collect(settings: &Settings, sources: &Sources) -> (Vec<(String, String)>
     for (k, v) in std::env::vars() {
         take(&k, &v, &mut found);
     }
+    // Each `.env` as well as the environment, even where a name is in both: an app whose
+    // `.env` says otherwise prints its own value, and with several sites one environment
+    // variable must not hide every site's `DB_PASSWORD` but the first.
     for d in &sources.dirs {
         let file = crate::doctor::read_env(&d.join(".env"));
         for (k, v) in &file {
-            if std::env::var_os(k).is_none() {
-                take(k, v, &mut found);
-            }
+            take(k, v, &mut found);
         }
     }
     for (k, v) in &sources.env {
@@ -712,6 +786,8 @@ pub struct GuardBody<B> {
     done: bool,
     /// Trailers, sent after what was held.
     trailers: Option<Frame<Bytes>>,
+    /// Says what was withheld: [`report`], unless the egress proxy says it its own way.
+    report: fn(&Hit, &str, &str, bool),
 }
 
 impl<B> GuardBody<B> {
@@ -724,12 +800,18 @@ impl<B> GuardBody<B> {
             path,
             done: false,
             trailers: None,
+            report,
         }
+    }
+
+    pub fn reporting(mut self, report: fn(&Hit, &str, &str, bool)) -> Self {
+        self.report = report;
+        self
     }
 
     fn withhold(&mut self, hit: &Hit) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         self.done = true;
-        report(hit, &self.host, &self.path, true);
+        (self.report)(hit, &self.host, &self.path, true);
         Poll::Ready(Some(Err(std::io::Error::other(
             "output guard withheld the rest of this response",
         ))))
@@ -858,6 +940,46 @@ mod tests {
         let gh = Guard::new(&[("GH_TOKEN".into(), token.into())], None, true).unwrap();
         let body = format!("x{token}y");
         assert_eq!(gh.scan(body.as_bytes()).unwrap().what, "GH_TOKEN");
+    }
+
+    /// A key's prefix inside an identifier is not a key, wherever the stream's chunks
+    /// happen to split it: the byte before a cut is remembered.
+    #[test]
+    fn an_identifier_is_not_a_key_whatever_the_chunks() {
+        let g = guard();
+        let body = format!(
+            "{}foo_sk_live_{}{}",
+            "x".repeat(200),
+            "a".repeat(40),
+            "y".repeat(100)
+        );
+        assert_eq!(g.scan(body.as_bytes()), None, "the whole body is clean");
+        let b = Bytes::from(body);
+        for i in 1..b.len() {
+            for j in (i + 1..b.len()).step_by(3).take(80) {
+                let mut s = Stream::default();
+                let r = s
+                    .feed(&g, &b.slice(..i))
+                    .and_then(|_| s.feed(&g, &b.slice(i..j)))
+                    .and_then(|_| s.feed(&g, &b.slice(j..)));
+                assert!(r.is_ok(), "cut at {i} and {j}: {:?}", r.err());
+            }
+        }
+        // A real key after a word boundary is still found across the same cuts.
+        let key = format!(
+            "{} sk_live_{}{}",
+            "x".repeat(200),
+            "a".repeat(40),
+            "y".repeat(10)
+        );
+        let b = Bytes::from(key);
+        for i in 1..b.len() {
+            let mut s = Stream::default();
+            let r = s
+                .feed(&g, &b.slice(..i))
+                .and_then(|_| s.feed(&g, &b.slice(i..)));
+            assert!(r.is_err(), "the key was missed with a cut at {i}");
+        }
     }
 
     #[test]
@@ -1026,6 +1148,84 @@ mod tests {
             .iter()
             .any(|(n, v)| n == "STRIPE_WEBHOOK_SECRET" && v == "whsec_from_the_config_0123"));
         assert!(!found.iter().any(|(n, _)| n == "APP_NAME"));
+    }
+
+    /// The password in a URL or DSN is guarded, as written and decoded; a URL without
+    /// one is no secret and no warning.
+    #[test]
+    fn a_url_s_password_is_guarded() {
+        let pw = "s3cr3t%2Fpassw0rd-for-redis";
+        let sources = Sources {
+            dirs: Vec::new(),
+            env: vec![
+                (
+                    "DATABASE_URL".into(),
+                    "postgres://app:correct-horse-battery-staple@db:5432/app".into(),
+                ),
+                ("REDIS_URL".into(), format!("redis://:{pw}@cache:6379/0")),
+                (
+                    "MAIL_URL".into(),
+                    "smtp://mailer:p@ss:with-odd:chars-in-it@smtp.example.com:587".into(),
+                ),
+                ("APP_URL".into(), "https://shop.example.com".into()),
+                (
+                    "SENTRY_DSN".into(),
+                    "https://abc@o0.ingest.sentry.io/1".into(),
+                ),
+                (
+                    "VITE_API_URL".into(),
+                    "https://u:a-public-value-in-js@api.example.com".into(),
+                ),
+            ],
+        };
+        let (found, short) = collect(&Settings::default(), &sources);
+        let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["DATABASE_URL", "REDIS_URL", "MAIL_URL"]);
+        assert!(short.is_empty(), "{short:?}");
+
+        let g = Guard::new(&found, None, false).unwrap();
+        for body in [
+            "SQLSTATE[08006] connection to db failed: password correct-horse-battery-staple"
+                .to_string(),
+            format!("redis said NOAUTH for {pw}"),
+            "auth with s3cr3t/passw0rd-for-redis failed".to_string(),
+            "login p@ss:with-odd:chars-in-it refused".to_string(),
+        ] {
+            assert!(g.scan(body.as_bytes()).is_some(), "{body}");
+        }
+        assert_eq!(
+            g.scan(b"<a href=\"https://shop.example.com\">shop</a> db:5432 app"),
+            None
+        );
+        assert_eq!(url_password("https://host:443/@user"), None);
+        assert_eq!(url_password("redis://cache:6379"), None);
+    }
+
+    /// An app's `.env` is guarded even where Askr's own environment has the same name with
+    /// another value: that is how a second site's `DB_PASSWORD` would go unguarded.
+    #[test]
+    fn a_dot_env_value_is_guarded_beside_the_environment_s() {
+        let dir = std::env::temp_dir().join(format!("askr-guard-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // PATH is always in the environment; named in `output_guard_env` it is guarded.
+        std::fs::write(dir.join(".env"), "PATH=the-site-s-own-value-0123456789\n").unwrap();
+        let settings = Settings {
+            env: vec!["PATH".into()],
+            ..Settings::default()
+        };
+        let sources = Sources {
+            dirs: vec![dir.clone()],
+            env: Vec::new(),
+        };
+        let (found, _) = collect(&settings, &sources);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found
+            .iter()
+            .any(|(n, v)| n == "PATH" && v == "the-site-s-own-value-0123456789"));
+        let env = std::env::var("PATH").unwrap();
+        if env.len() >= MIN_LEN {
+            assert!(found.iter().any(|(n, v)| n == "PATH" && *v == env));
+        }
     }
 
     #[test]

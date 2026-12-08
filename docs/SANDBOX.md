@@ -15,7 +15,7 @@ Two independent layers (Linux only; no effect elsewhere):
 ## seccomp — no new processes
 
 `--sandbox` installs a seccomp-BPF filter (all threads) that makes
-`execve`/`execveat`/`ptrace`/`process_vm_*` return `EPERM`. So a compromised
+`execve`/`execveat`/`ptrace`/`process_vm_*`/`pidfd_getfd` return `EPERM`. So a compromised
 request **can't launch a shell** — `shell_exec`/`exec`/`Symfony\Process` just
 fail. It's applied before the PHP/tokio threads are created, so it covers the
 thread PHP runs on.

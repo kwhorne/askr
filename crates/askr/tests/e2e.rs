@@ -4153,6 +4153,9 @@ fn config_file_with_conflicting_flags_is_refused() {
 #[test]
 fn the_egress_proxy_adds_a_key_php_cannot_read() {
     let echo = EchoUpstream::start(free_port());
+    // The proxy withholds an answer that carries the key: the echo leaves it out.
+    echo.auth.store(1, std::sync::atomic::Ordering::SeqCst);
+    let last = || echo.last.lock().unwrap().clone();
     let keys = unique_dir("egress-keys");
     let key = keys.join("openai.key");
     std::fs::write(&key, "sk-egress-test-first\n").unwrap();
@@ -4220,7 +4223,8 @@ rate = 3
         ],
     );
     assert_eq!(r.status, 200, "{}\n{}", r.body, s.log_contents());
-    let seen = r.body.to_ascii_lowercase();
+    assert!(r.body.contains("authorization: [redacted]"), "{}", r.body);
+    let seen = last().to_ascii_lowercase();
     assert!(
         r.body.contains("POST /v1/responses?stream=true "),
         "{}",
@@ -4248,6 +4252,32 @@ rate = 3
         r.body
     );
     assert!(r.body.contains(r#"BODY:{"model":"x"}"#), "{}", r.body);
+
+    // An answer that carries the key back is not PHP's to read: in a header it is a
+    // 502, in the body the rest of the answer is withheld.
+    echo.auth.store(2, std::sync::atomic::Ordering::SeqCst);
+    let r = via("/openai/v1/echo", &[]);
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert!(!r.body.contains("sk-egress"), "{}", r.body);
+    assert!(
+        r.header("x-echo-authorization").is_none(),
+        "{:?}",
+        r.headers
+    );
+    echo.auth.store(0, std::sync::atomic::Ordering::SeqCst);
+    let r = request_with_body(egress_port, "POST", "/openai/v1/echo", &[], "{}");
+    assert!(!r.body.contains("sk-egress"), "{}", r.body);
+    assert!(
+        last().contains("sk-egress-test-first"),
+        "the key was sent: {}",
+        last()
+    );
+    wait_for(
+        "the withheld answer in the log",
+        Duration::from_secs(5),
+        || s.log_has("the API's answer carried the route's key"),
+    );
+    echo.auth.store(1, std::sync::atomic::Ordering::SeqCst);
 
     // Nowhere but the route's target.
     assert_eq!(via("/openai/v1/../../admin", &[]).status, 400);
@@ -4285,9 +4315,7 @@ rate = 3
     std::fs::write(&key, "sk-egress-test-second").unwrap();
     s.signal(libc::SIGHUP);
     wait_for("the rotated key", Duration::from_secs(5), || {
-        via("/openai/v1/x", &[])
-            .body
-            .contains("sk-egress-test-second")
+        via("/openai/v1/x", &[]).status == 200 && last().contains("sk-egress-test-second")
     });
     // And a key that is gone is a 503, not a request without one.
     std::fs::remove_file(&key).unwrap();
@@ -4388,23 +4416,44 @@ rate = 3
             .collect::<Vec<i32>>()
     };
     let first = *proxies().last().unwrap();
+    // The proxy holds the keys: it runs under the same seccomp filter as a sandboxed
+    // worker, so a flaw in it cannot start a program.
+    // One filter more than the master that forked it: a container may have put one on
+    // every process already.
+    if cfg!(target_os = "linux") {
+        let field = |pid: &str, name: &str| -> Option<String> {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.trim().to_string())
+        };
+        let me = first.to_string();
+        let parent = field(&me, "PPid:").unwrap();
+        match (
+            field(&me, "Seccomp_filters:"),
+            field(&parent, "Seccomp_filters:"),
+        ) {
+            (Some(own), Some(master)) => assert!(
+                own.parse::<u32>().unwrap() > master.parse::<u32>().unwrap(),
+                "the proxy has {own} seccomp filters, the master {master}"
+            ),
+            // Before Linux 5.9: no count, only whether there is a filter.
+            _ => assert_eq!(field(&me, "Seccomp:").as_deref(), Some("2")),
+        }
+    }
     unsafe { libc::kill(first, libc::SIGKILL) };
     wait_for("a new proxy", Duration::from_secs(10), || {
         proxies().len() >= 2
-            && via("/openai/v1/x", &[])
-                .body
-                .contains("sk-egress-test-third")
+            && via("/openai/v1/x", &[]).status == 200
+            && last().contains("sk-egress-test-third")
     });
     std::fs::write(&key, "sk-egress-test-fourth").unwrap();
     s.signal(libc::SIGHUP);
     wait_for(
         "the new proxy to read the key again",
         Duration::from_secs(5),
-        || {
-            via("/openai/v1/x", &[])
-                .body
-                .contains("sk-egress-test-fourth")
-        },
+        || via("/openai/v1/x", &[]).status == 200 && last().contains("sk-egress-test-fourth"),
     );
     let _ = std::fs::remove_dir_all(&keys);
 }
@@ -4415,6 +4464,12 @@ rate = 3
 /// pooled connection to a listener the test stops.
 struct EchoUpstream {
     port: u16,
+    /// The last request, as received.
+    last: std::sync::Arc<std::sync::Mutex<String>>,
+    /// What it does with an `Authorization` it receives: 0 echoes it, 1 echoes it as
+    /// `[redacted]` (the egress proxy withholds an answer that carries its key), 2 echoes
+    /// it and sends it back in an `X-Echo-Authorization` header as well.
+    auth: std::sync::Arc<std::sync::atomic::AtomicU8>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -4435,6 +4490,9 @@ impl EchoUpstream {
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
+        let last = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let auth = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let (last_w, auth_r) = (last.clone(), auth.clone());
         let thread = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4486,16 +4544,32 @@ impl EchoUpstream {
                     }
                 }
                 let reply = format!("UPSTREAM\n{head}\nBODY:{}", String::from_utf8_lossy(&body));
+                *last_w.lock().unwrap() = reply.clone();
+                let mode = auth_r.load(std::sync::atomic::Ordering::SeqCst);
+                let sent = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|l| l["authorization:".len()..].trim().to_string());
+                let reply = match (&sent, mode) {
+                    (Some(a), 1) => reply.replace(a.as_str(), "[redacted]"),
+                    _ => reply,
+                };
+                let extra = match (&sent, mode) {
+                    (Some(a), 2) => format!("X-Echo-Authorization: {a}\r\n"),
+                    _ => String::new(),
+                };
                 let _ = write!(
                     conn,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{reply}",
+                     {extra}Connection: close\r\n\r\n{reply}",
                     reply.len()
                 );
             }
         });
         EchoUpstream {
             port,
+            last,
+            auth,
             stop,
             thread: Some(thread),
         }
