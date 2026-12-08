@@ -452,18 +452,21 @@ pub(crate) fn supervise(
                 st.reset();
             }
         }
+        let mask = block_lifecycle_signals();
         // SAFETY: fork before any tokio runtime exists on this thread; the child
         // builds its own. Only async-signal-safe work runs pre-exec.
         match unsafe { libc::fork() } {
             0 => {
                 // Child: the master coordinates lifecycle. Ignore SIGINT/SIGHUP
                 // (don't inherit the master's handlers); SIGTERM stays default so
-                // the web worker's tokio / queue:work can catch it.
+                // the web worker's tokio / queue:work can catch it. A signal sent
+                // before this has waited, blocked, and now meets the new handlers.
                 unsafe {
                     libc::signal(libc::SIGINT, libc::SIG_IGN);
                     libc::signal(libc::SIGHUP, libc::SIG_IGN);
                     libc::signal(libc::SIGTERM, libc::SIG_DFL);
                 }
+                restore_signals(&mask);
                 MY_SLOT.store(i, Ordering::SeqCst);
                 // Which application's shared memory this process talks to.
                 //
@@ -524,6 +527,12 @@ pub(crate) fn supervise(
             }
             pid => {
                 CHILDREN[i].store(pid, Ordering::SeqCst);
+                // A shutdown that began while this child was being forked: its handler
+                // may have run on another thread before the pid was stored, and told
+                // everyone but this one.
+                if SHUTDOWN.load(Ordering::SeqCst) {
+                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                }
                 SPAWN_AT[i].store(now_secs(), Ordering::SeqCst);
                 let label = match kind {
                     Kind::Web => "web",
@@ -534,12 +543,21 @@ pub(crate) fn supervise(
                 tracing::info!(pid, slot = i, kind = label, "spawned");
             }
         }
+        restore_signals(&mask);
     };
 
+    // The handlers before the first fork. A SIGTERM during the fork storm used to meet
+    // the default action: the master died at once, and the workers it had forked so far
+    // were left running with nobody to stop them (`systemctl stop` right after a start,
+    // or a test that is done quickly).
+    install_signals();
     // The egress proxy first, while this process is still single-threaded, and before
     // any worker could call it.
     egress.start();
     for i in 0..workers {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
         // Only the floor number of queue workers start now; the autoscaler adds
         // more (up to queue_max) when the backlog grows.
         if kind_of(i) == Kind::Queue && (i - web) >= queue_min {
@@ -593,7 +611,6 @@ pub(crate) fn supervise(
         }
     }
 
-    install_signals();
     // Applications Askr runs: after the initial fork storm, for the reason given above
     // the admin plane — starting one spawns a probe thread.
     apps.boot();
@@ -1118,7 +1135,24 @@ extern "C" fn cow_ready_trampoline(ctx: *mut c_void) -> c_int {
     START_TIME.store(now_secs(), Ordering::SeqCst);
     let autoscale = cc.max > cc.min;
 
-    let mut signals_installed = false;
+    // In CoW, all of INT/TERM/HUP shut the template down (new code is picked up by
+    // restarting the process, e.g. systemctl restart). Installed before the first fork,
+    // so a signal during it is not the default action that leaves the workers behind.
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+    }
+    let mut announced = false;
     let mut tick: u32 = 0;
     let mut idle_ticks: u32 = 0;
     loop {
@@ -1127,37 +1161,26 @@ extern "C" fn cow_ready_trampoline(ctx: *mut c_void) -> c_int {
         // down). Slots at index >= desired are left empty — that's how we harvest.
         for (i, child) in CHILDREN.iter().enumerate().take(desired) {
             if !SHUTDOWN.load(Ordering::SeqCst) && child.load(Ordering::SeqCst) == 0 {
+                let mask = block_lifecycle_signals();
                 match unsafe { libc::fork() } {
                     0 => {
-                        cow_child_setup(cc);
+                        cow_child_setup(cc, &mask);
                         return 0; // child returns to PHP → serves the warm app
                     }
                     -1 => tracing::error!(worker = i, "cow fork failed"),
                     pid => {
                         child.store(pid, Ordering::SeqCst);
+                        if SHUTDOWN.load(Ordering::SeqCst) {
+                            unsafe { libc::kill(pid, libc::SIGTERM) };
+                        }
                         tracing::info!(pid, worker = i, "cow worker forked (warm)");
                     }
                 }
+                restore_signals(&mask);
             }
         }
-        if !signals_installed {
-            // In CoW, all of INT/TERM/HUP shut the template down (new code is
-            // picked up by restarting the process, e.g. systemctl restart).
-            unsafe {
-                libc::signal(
-                    libc::SIGINT,
-                    on_terminate as *const () as libc::sighandler_t,
-                );
-                libc::signal(
-                    libc::SIGTERM,
-                    on_terminate as *const () as libc::sighandler_t,
-                );
-                libc::signal(
-                    libc::SIGHUP,
-                    on_terminate as *const () as libc::sighandler_t,
-                );
-            }
-            signals_installed = true;
+        if !announced {
+            announced = true;
             tracing::info!(
                 min = cc.min,
                 max = cc.max,
@@ -1237,12 +1260,13 @@ extern "C" fn cow_ready_trampoline(ctx: *mut c_void) -> c_int {
 
 /// In a forked CoW worker: install its serving bridge and spawn its tokio
 /// runtime + accept loop, then return so the inherited PHP serving loop runs.
-pub(crate) fn cow_child_setup(cc: &CowCtx) {
+pub(crate) fn cow_child_setup(cc: &CowCtx, mask: &libc::sigset_t) {
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
+    restore_signals(mask);
     if cc.config.sandbox {
         crate::sandbox::apply_or_refuse(&crate::sandbox::SandboxConfig {
             write_paths: cc.config.sandbox_write.clone(),
@@ -1379,6 +1403,29 @@ fn begin_reload() {
         RELOAD_CURSOR.store(0, Ordering::SeqCst);
         roll_next();
     }
+}
+
+/// Block the signals the master handles, in this thread, around a fork. The child resets
+/// those handlers before one of them can run in it, and the parent stores the child's
+/// pid before its own handler, on this thread, looks for it. Returns the mask to put back.
+pub(crate) fn block_lifecycle_signals() -> libc::sigset_t {
+    // SAFETY: plain sigset manipulation on a local; pthread_sigmask changes only this
+    // thread's mask.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        old
+    }
+}
+
+pub(crate) fn restore_signals(old: &libc::sigset_t) {
+    // SAFETY: restores a mask `block_lifecycle_signals` returned.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
 }
 
 pub(crate) fn install_signals() {

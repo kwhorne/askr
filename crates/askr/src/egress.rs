@@ -292,12 +292,20 @@ impl Supervisor {
 
 /// Fork the proxy. In the child this never returns.
 fn spawn(settings: &Arc<Settings>) -> std::io::Result<i32> {
+    // The master's handlers are installed by now: blocked across the fork, so the child
+    // has its own before one could run in it.
+    let mask = crate::supervisor::block_lifecycle_signals();
     // SAFETY: the child resets what it inherited and builds its own runtime; the master
     // forks its workers the same way.
-    match unsafe { libc::fork() } {
+    let pid = unsafe { libc::fork() };
+    if pid != 0 {
+        crate::supervisor::restore_signals(&mask);
+    }
+    match pid {
         -1 => Err(std::io::Error::last_os_error()),
         0 => {
             child_setup();
+            crate::supervisor::restore_signals(&mask);
             let code = match run(settings.clone()) {
                 Ok(()) => 0,
                 Err(e) => {
