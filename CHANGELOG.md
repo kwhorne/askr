@@ -3,9 +3,13 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.13.1 — 2026-12-08
 
-### Added
+Fixes from a review of 1.12 and 1.13: the egress proxy's counts, and what sandbox-learn
+could not see. Each fix has a test that fails without it, run on macOS and on Linux.
+Nothing to change; see [docs/UPGRADING.md](docs/UPGRADING.md#to-1131).
+
+### Changed
 
 - **`askr sandbox-report` points calls to port 443 at the egress proxy.** When the
   application connected to 443, the report notes that an `[[egress.route]]` can make

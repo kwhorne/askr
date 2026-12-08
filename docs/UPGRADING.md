@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.13.0; ARCH=$(uname -m)
+VER=v1.13.1; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.13.0     # or :1.13 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.13.1     # or :1.13 to follow patches
 ```
 
 Pin the **exact** version in production and bump it deliberately. `:1.13` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.13.0-full`) are the same server built with the optional features
+The `-full` tags (`1.13.1-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,19 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.13.1
+
+**Nothing to change.** What you may notice:
+
+- **The egress proxy's `failed` count includes withheld answers, and `forwarded` no
+  longer does.** An answer withheld as a `502`, because it carried the key or came
+  compressed, used to count as both. A dashboard that adds the two together now sees one
+  call where it saw two.
+- **A learn file is `0600`.** Something other than its owner that read it, such as a CI
+  step under another user, needs to be given access.
+- **sandbox-learn's temporary file is `<file>.tmp`**, beside the file, instead of the
+  file's name with its extension replaced.
 
 ### To 1.13.0
 
