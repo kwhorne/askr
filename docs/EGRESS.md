@@ -170,6 +170,15 @@ Http::withOptions(['curl' => [CURLOPT_UNIX_SOCKET_PATH => '/run/askr/egress.sock
 - Redirects are not followed; the application gets them as they are.
 - Responses stream: a streamed completion (SSE) reaches the application as it is
   written.
+- An answer that carries the route's own key back never reaches the application. An
+  endpoint that echoes the request, or an error message that quotes the key, would
+  otherwise hand PHP what the proxy keeps from it. In a header it is a `502`; in the
+  body, the answer stops before the key and the application sees it cut short. Both are
+  logged as an error and counted as `failed`. To make the body readable, the proxy asks
+  the API for an uncompressed answer (`Accept-Encoding: identity`; PHP's HTTP client
+  decodes nothing it did not get compressed), and an API that compresses it all the
+  same gets a `502`. A key shorter than 16 characters is not looked for, as the
+  [output guard](OUTPUT-GUARD.md) doesn't.
 - An API that doesn't answer is a `502`. One that doesn't answer in `timeout` is a `504`.
   A route whose key file can't be read answers `503` and sends nothing. A key file must
   be a regular file of at most 16 KB.
@@ -208,6 +217,13 @@ The key has to be somewhere PHP can't reach.
   up to 30 seconds.
 - **Not dumpable** (Linux). Other processes running as the same user can't read its
   memory through `/proc/<pid>/mem`, and it leaves no core dump.
+- **No programs** (Linux). The proxy runs under the same seccomp filter as a
+  [sandboxed worker](SANDBOX.md#seccomp--no-new-processes): it cannot `execve`, trace
+  another process, read its memory or take its file descriptors. A flaw in how it reads
+  an API's answer can't become a program run with the keys.
+- **A socket only Askr's user can open.** With `listen = "unix:…"`, the socket is created
+  under a umask that leaves it to its owner, so there is no moment in which another user
+  could connect before it is `chmod 600`.
 - **Hidden files** (Linux 5.13+, Landlock). Every worker, queue worker, the scheduler,
   every `[[sidecar]]` command and every
   [application Askr runs](LARAVEL-RUST.md#let-askr-run-it) is kept from reading the key

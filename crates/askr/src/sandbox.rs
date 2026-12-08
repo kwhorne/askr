@@ -530,19 +530,33 @@ pub fn with_link_targets(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Block process creation and debugging syscalls (return EPERM so PHP's exec()
 /// fails gracefully rather than killing the worker). TSYNC covers all threads.
 #[cfg(target_os = "linux")]
-fn seccomp_no_exec() -> anyhow::Result<()> {
-    use seccompiler::{apply_filter_all_threads, BpfProgram, SeccompAction, SeccompFilter};
+pub(crate) fn seccomp_no_exec() -> anyhow::Result<()> {
+    let prog = no_exec_filter()?;
+    seccompiler::apply_filter_all_threads(&prog)
+        .map_err(|e| anyhow::anyhow!("seccomp apply: {e}"))?;
+    Ok(())
+}
+
+/// The syscalls that start a program or reach into another process: `execve`, and the
+/// ways to read a process's memory or take its file descriptors (`pidfd_getfd`, which
+/// would hand over the egress proxy's connections and key file).
+#[cfg(target_os = "linux")]
+const NO_EXEC: [libc::c_long; 6] = [
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_pidfd_getfd,
+];
+
+#[cfg(target_os = "linux")]
+fn no_exec_filter() -> anyhow::Result<seccompiler::BpfProgram> {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
     use std::collections::BTreeMap;
 
-    let denied = [
-        libc::SYS_execve,
-        libc::SYS_execveat,
-        libc::SYS_ptrace,
-        libc::SYS_process_vm_readv,
-        libc::SYS_process_vm_writev,
-    ];
     let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
-    for sc in denied {
+    for sc in NO_EXEC {
         rules.insert(sc, vec![]); // empty rule set = always match this syscall
     }
 
@@ -561,8 +575,7 @@ fn seccomp_no_exec() -> anyhow::Result<()> {
     let prog: BpfProgram = filter
         .try_into()
         .map_err(|e| anyhow::anyhow!("seccomp compile: {e}"))?;
-    apply_filter_all_threads(&prog).map_err(|e| anyhow::anyhow!("seccomp apply: {e}"))?;
-    Ok(())
+    Ok(prog)
 }
 
 // --- processes Askr starts --------------------------------------------------------------
@@ -806,6 +819,56 @@ pub fn enter_child(fd: std::os::fd::RawFd, own_proc: bool) -> std::io::Result<()
 
 #[cfg(test)]
 mod tests {
+
+    /// Every syscall in the filter fails with EPERM once it is installed — the one that
+    /// takes another process's file descriptors as well as `execve`. Checked in a forked
+    /// child, so the test process keeps its own syscalls.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_filter_blocks_exec_and_taking_another_process_s_fds() {
+        let prog = no_exec_filter().unwrap();
+        let path = c"/bin/true";
+        let argv = [path.as_ptr(), std::ptr::null()];
+        let envp = [std::ptr::null::<libc::c_char>()];
+        // SAFETY: the child makes raw syscalls only and leaves with _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let code = unsafe {
+                let eperm = |r: libc::c_long| r == -1 && *libc::__errno_location() == libc::EPERM;
+                // A container's own filter (Docker's default) may already refuse it.
+                if eperm(libc::syscall(libc::SYS_pidfd_getfd, -1, 0, 0)) {
+                    libc::_exit(13);
+                }
+                if seccompiler::apply_filter(&prog).is_err() {
+                    libc::_exit(10);
+                }
+                // A bad pidfd: EBADF if the call got through, EPERM if the filter stopped it.
+                if !eperm(libc::syscall(libc::SYS_pidfd_getfd, -1, 0, 0)) {
+                    libc::_exit(11);
+                }
+                if !eperm(libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) as libc::c_long)
+                {
+                    libc::_exit(12);
+                }
+                0
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status), "status {status}");
+        if libc::WEXITSTATUS(status) == 13 {
+            eprintln!("pidfd_getfd is refused here already (a container's filter): not tested");
+            return;
+        }
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "10: not applied, 11: pidfd_getfd, 12: execve"
+        );
+    }
+
     use super::*;
 
     /// The policy, which is the part worth testing — and testable everywhere, unlike

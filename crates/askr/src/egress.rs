@@ -15,6 +15,9 @@
 //!   reads them, so no worker inherits them, not even one respawned later.
 //! * It is not dumpable: `/proc/<pid>/mem` and core dumps are closed to the user it runs
 //!   as (Linux).
+//! * It runs no program: the sandbox's seccomp filter (Linux).
+//! * An API's answer that carries the route's key back is withheld: PHP would otherwise
+//!   get the key from an endpoint that echoes the request.
 //! * The workers, and every application Askr runs, cannot read the key files: they are
 //!   hidden with Landlock, as `sandbox_hide` hides paths (Linux 5.13+). Without
 //!   Landlock the files are readable by PHP and the guarantee does not hold; Askr says so
@@ -345,7 +348,8 @@ fn spawn(settings: &Arc<Settings>) -> std::io::Result<i32> {
 }
 
 /// The master's signal handlers are no business of this process's — its SIGHUP handler
-/// would roll the workers from here — and nobody should read its memory. SIGHUP is
+/// would roll the workers from here — nobody should read its memory, and it runs no
+/// program. SIGHUP is
 /// ignored until `serve` takes it over: the default would end the proxy, and a reload
 /// right after a start used to.
 fn child_setup() {
@@ -355,6 +359,15 @@ fn child_setup() {
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
         #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
+        // Files it creates are its own: the Unix socket it listens on is never, for an
+        // instant, one another user could connect to before it is chmod 600.
+        libc::umask(0o077);
+    }
+    // It holds the keys and talks to the internet: a flaw in parsing an answer must not
+    // become a program run with them, or a way into another process.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = crate::sandbox::seccomp_no_exec() {
+        tracing::warn!(error = %e, "egress: seccomp not applied");
     }
 }
 
@@ -548,8 +561,23 @@ fn run(settings: Arc<Settings>) -> anyhow::Result<()> {
     rt.block_on(serve(settings))
 }
 
-/// The keys, as header values ready to send. `None`: the file could not be read.
-struct Keys(std::sync::RwLock<Vec<Option<HeaderValue>>>);
+/// A route's key: the header value to send, and a guard that finds the key in what the
+/// API answers (`None` for a key under [`crate::guard::MIN_LEN`] bytes).
+#[derive(Clone)]
+struct Key {
+    header: HeaderValue,
+    guard: Option<Arc<crate::guard::Guard>>,
+}
+
+/// Never the key itself.
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key(..)")
+    }
+}
+
+/// The keys, ready to send. `None`: the file could not be read.
+struct Keys(std::sync::RwLock<Vec<Option<Key>>>);
 
 impl Keys {
     fn load(s: &Settings) -> Keys {
@@ -559,7 +587,7 @@ impl Keys {
     }
 
     fn reload(&self, s: &Settings) {
-        let values: Vec<Option<HeaderValue>> = s
+        let values: Vec<Option<Key>> = s
             .routes
             .iter()
             .enumerate()
@@ -584,7 +612,7 @@ impl Keys {
         }
     }
 
-    fn get(&self, i: usize) -> Option<HeaderValue> {
+    fn get(&self, i: usize) -> Option<Key> {
         self.0.read().ok()?.get(i).cloned().flatten()
     }
 }
@@ -594,7 +622,7 @@ const MAX_KEY: u64 = 16 * 1024;
 
 /// The header value for `r`: its file's contents, without the trailing newline an editor
 /// leaves, put into `value`. Never logged.
-fn read_key(r: &Route) -> Result<HeaderValue, String> {
+fn read_key(r: &Route) -> Result<Key, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     // Non-blocking, so a FIFO put where the key should be can't hang the proxy in
@@ -621,7 +649,11 @@ fn read_key(r: &Route) -> Result<HeaderValue, String> {
     let mut v = HeaderValue::from_str(&r.value.replace("{secret}", key))
         .map_err(|_| "the key is not a valid header value".to_string())?;
     v.set_sensitive(true);
-    Ok(v)
+    let guard = crate::guard::Guard::new(&[(r.name.clone(), key.to_string())], None, false);
+    Ok(Key {
+        header: v,
+        guard: guard.map(Arc::new),
+    })
 }
 
 type Client = hyper_util::client::legacy::Client<
@@ -813,7 +845,7 @@ where
     });
 }
 
-type Body = BoxBody<Bytes, hyper::Error>;
+type Body = BoxBody<Bytes, std::io::Error>;
 
 fn plain(status: StatusCode, msg: String) -> Response<Body> {
     Response::builder()
@@ -825,6 +857,16 @@ fn plain(status: StatusCode, msg: String) -> Response<Body> {
                 .boxed(),
         )
         .expect("a static response is valid")
+}
+
+/// The key in the body of an API's answer: the rest is withheld, and PHP sees a
+/// response cut short.
+fn key_in_answer(_hit: &crate::guard::Hit, route: &str, path: &str, _streamed: bool) {
+    tracing::error!(
+        route,
+        path,
+        "egress: the API's answer carried the route's key. The rest of it was withheld"
+    );
 }
 
 /// Headers never passed on: the connection's own, a client's credentials, and where the
@@ -1026,7 +1068,13 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
                 h.insert(hyper::header::HOST, v);
             }
         }
-        h.insert(route.header.clone(), key);
+        h.insert(route.header.clone(), key.header.clone());
+        // An answer Askr can read, to look for the key in it. PHP's HTTP client asks for
+        // gzip and decodes it; it decodes nothing it did not get compressed.
+        h.insert(
+            hyper::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
     }
     let Ok(out) = out.body(body) else {
         count(|s| &s.refused);
@@ -1065,7 +1113,41 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
             for k in hop {
                 parts.headers.remove(k);
             }
-            Response::from_parts(parts, body.boxed())
+            let body = body.map_err(std::io::Error::other);
+            let Some(guard) = key.guard else {
+                return Response::from_parts(parts, body.boxed());
+            };
+            // An API that answers with the key it was sent — an endpoint that echoes the
+            // request, an error message that quotes it — must not hand it to PHP.
+            if guard.scan_header_map(&parts.headers).is_some() {
+                count(|s| &s.failed);
+                tracing::error!(route = %name, path = %path,
+                    "egress: the API's answer carried the route's key in a header. Withheld");
+                return plain(
+                    StatusCode::BAD_GATEWAY,
+                    format!("askr egress: {name}: the answer carried the key; withheld"),
+                );
+            }
+            if parts
+                .headers
+                .get(hyper::header::CONTENT_ENCODING)
+                .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+            {
+                count(|s| &s.failed);
+                tracing::error!(route = %name, path = %path,
+                    "egress: the API compressed its answer though asked not to; it cannot be \
+                     searched for the key. Withheld");
+                return plain(
+                    StatusCode::BAD_GATEWAY,
+                    format!("askr egress: {name}: a compressed answer; withheld"),
+                );
+            }
+            Response::from_parts(
+                parts,
+                crate::guard::GuardBody::new(body, guard, name.to_string(), path.clone())
+                    .reporting(key_in_answer)
+                    .boxed(),
+            )
         }
         Ok(Err(e)) => {
             count(|s| &s.failed);
@@ -1283,7 +1365,7 @@ mod tests {
             rate: None,
         };
         std::fs::write(&file, "sk-test-123\n").unwrap();
-        let v = read_key(&route("Bearer {secret}")).unwrap();
+        let v = read_key(&route("Bearer {secret}")).unwrap().header;
         assert_eq!(v, "Bearer sk-test-123");
         assert!(v.is_sensitive());
         std::fs::write(&file, "\n").unwrap();

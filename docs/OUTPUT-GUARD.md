@@ -14,15 +14,22 @@ Or `askr serve --output-guard`.
 ## What it looks for
 
 - **The application's secrets.** Askr reads them where Laravel does: the process
-  environment first, then the `.env` of each application it serves (the directory above
+  environment, and the `.env` of each application it serves (the directory above
   each `root`, `[worker] app_base`, and each `[server.app]`/`[site.app]` `dir`) — quoted
   values, comments after them and multi-line values (a PEM key) as Laravel reads them —
-  and the `env` Askr gives each `[server.app]`/`[site.app]`. A variable counts as a
-  secret by its name:
+  and the `env` Askr gives each `[server.app]`/`[site.app]`. A name in both the
+  environment and a `.env` is guarded with both values: with several sites, one
+  `DB_PASSWORD` in Askr's environment does not leave every other site's unguarded. A
+  variable counts as a secret by its name:
 
   | Guarded | Not guarded by name |
   | --- | --- |
   | `APP_KEY`, `APP_PREVIOUS_KEYS`, Askr's `ASKR_ADMIN_TOKEN`, `*_SECRET`, `*_SECRET_KEY`, `*_SECRET_ACCESS_KEY`, `*_PASSWORD`, `*_PRIVATE_KEY` | `*_KEY`, `*_API_KEY`, `*_TOKEN`, and anything starting `VITE_`, `MIX_`, `PUBLIC_`, `NEXT_PUBLIC_`, `NUXT_PUBLIC_`, `REACT_APP_` |
+
+  A URL or DSN — `*_URL`, `*_URI`, `*_DSN`, such as `DATABASE_URL`, `DB_URL`,
+  `REDIS_URL`, `MAIL_URL` — is guarded for the password in it
+  (`scheme://user:password@host/…`), as written and percent-decoded. The rest of it is a
+  host name, so a URL without a password, `APP_URL` among them, is not guarded.
 
   The right-hand column is left out on purpose. Some of those are public by design and
   printed on every page — Stripe's publishable `STRIPE_KEY`, a maps key, `PUSHER_APP_KEY`
