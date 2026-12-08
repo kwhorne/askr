@@ -48,8 +48,8 @@ Or `askr serve --output-guard`.
   (`AKIA…`) is not among them — it is an identifier, not the secret, and AWS's own
   documentation prints example ones.
 
-The workers read these when they start, so a deploy that rolls them (`askr reload`,
-SIGHUP) brings the new values. A deploy of one application Askr runs
+The workers read these when they start, so a deploy that rolls them (`POST /api/reload`,
+SIGHUP, `systemctl reload askr`) brings the new values. A deploy of one application Askr runs
 (`POST /api/reload?app=NAME`) does not roll them; they read the values again when its new
 build starts serving, and when one restarts after a crash.
 

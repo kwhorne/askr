@@ -88,12 +88,12 @@ Docker, tarball and source installs are covered step by step in
 
 | | |
 | --- | --- |
-| **Runtime** | Embedded PHP 8.5 (non-ZTS, OPcache + JIT), Laravel's full extension set, one worker process per core on a shared listener, worker mode with per-request state reset |
+| **Runtime** | Embedded PHP 8.5 (non-ZTS, OPcache + JIT), Laravel's full extension set, one worker process per core on a shared listener, worker mode with per-request state reset. Laravel Rust binaries too: in front of one (`upstream`), or run, deployed and health-checked by Askr (`[site.app]`) |
 | **HTTP** | TLS (rustls) with HTTP/2 and optional HTTP/3, auto-TLS via ACME, virtual hosts, redirects, compression, streamed static files and uploads |
 | **Caching** | Response cache with tag invalidation, ESI fragment assembly, `PURGE`/`BAN`, declarative per-path rules, request coalescing, `stale-if-error`, survives restarts |
 | **Without Redis** | Shared-memory cache, sessions, atomic locks, counters, job queue and broadcasting — with Laravel drivers in [`packages/laravel`](packages/laravel) |
 | **Operations** | Zero-downtime rolling reload with canary judging, supervised queue workers and scheduler, fleet-wide rate limiting, leak-aware recycling, admin dashboard and Prometheus metrics |
-| **Security** | Signed and verified self-update, seccomp + Landlock sandbox, `unsafe` limited to the PHP FFI, shared memory and process control ([why](docs/ARCHITECTURE.md)) |
+| **Security** | Signed and verified self-update, seccomp + Landlock sandbox, output guard, an egress proxy that keeps API keys out of PHP, `unsafe` limited to the PHP FFI, shared memory and process control ([why](docs/ARCHITECTURE.md)) |
 
 Every capability is documented at
 [elyracode.com/docs/askr](https://elyracode.com/docs/askr/).

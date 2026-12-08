@@ -104,7 +104,7 @@ the other flags are ignored). See [Configuration](CONFIGURATION.md).
 | `--record-errors <DIR>` | off | Persist 5xx requests for `askr replay`. Sensitive. |
 | `--sandbox` | off | Linux hardening: seccomp no-exec. See [SANDBOX](SANDBOX.md). |
 | `--sandbox-write <DIR>` | — | Landlock: writes allowed only here (repeatable). |
-| `--sandbox-hide <DIR>` | — | Landlock: the workers can't read under this path, nor other processes' `/proc` (repeatable). |
+| `--sandbox-hide <DIR>` | — | Landlock: the workers can't read under this path, nor other processes' `/proc` (repeatable). Implies `--sandbox`, so seccomp no-exec is on too. |
 | `--output-guard` | off | Withhold responses that carry an application secret or the canary. See [Output guard](OUTPUT-GUARD.md). |
 
 Signals: **SIGHUP** = graceful rolling reload; **SIGTERM/SIGINT** = graceful drain + shutdown.

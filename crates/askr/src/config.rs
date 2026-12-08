@@ -143,8 +143,9 @@ pub struct AppSpec {
     #[serde(default)]
     pub sandbox_required: bool,
     /// Start each line the application writes with the process it came from, e.g.
-    /// `shop.test web[4242] | ` (default true). `false` hands it Askr's stdout and stderr
-    /// as they are, for a log shipper that reads JSON lines.
+    /// `shop.test web[4242] | ` (default false: its processes get Askr's stdout and
+    /// stderr as they are, as before the key existed, so a log shipper that reads JSON
+    /// lines keeps working).
     #[serde(default)]
     pub log_prefix: Option<bool>,
 }
@@ -286,7 +287,7 @@ fn resolve_backend(
         drain: std::time::Duration::from_secs(drain),
         health,
         sandbox,
-        log_prefix: spec.log_prefix.unwrap_or(true),
+        log_prefix: spec.log_prefix.unwrap_or(false),
     });
     Ok(Some(std::sync::Arc::new(up)))
 }

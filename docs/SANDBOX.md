@@ -52,7 +52,9 @@ the call succeeds while enforcing nothing, which used to look like success.
 
 Landlock write rules stop an exploit from changing anything. `sandbox_hide` stops it from
 reading what it shouldn't: other users' home directories, SSH keys, the other
-applications on the machine, and the environment of every other process.
+applications on the machine, and the environment of every other process. Setting it for
+the workers turns on `sandbox` too, so the seccomp no-exec filter applies as well, and
+`shell_exec` and friends fail.
 
 ```toml
 [server]

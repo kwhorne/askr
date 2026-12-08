@@ -7,11 +7,12 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Added
 
-- **Application output says which process wrote it.** Each line an application Askr
-  runs writes — its server, `queue:work`, `schedule:work` and `release` commands — starts
-  with the site, the process and its pid (`shop.test web[4242] | …`), on stdout or stderr
-  as written. `log_prefix = false` under `[server.app]` / `[site.app]` passes it on as
-  it is. See [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#let-askr-run-it).
+- **`log_prefix`: application output that says which process wrote it.** With
+  `log_prefix = true` under `[server.app]` / `[site.app]`, each line an application Askr
+  runs writes starts with the site, the process and its pid (`shop.test web[4242] | …`).
+  That covers its server, `queue:work`, `schedule:work` and `release` commands, and lines
+  stay on stdout or stderr as written. Off by default, so output reaches a log shipper
+  unchanged, as before. See [docs/LARAVEL-RUST.md](docs/LARAVEL-RUST.md#let-askr-run-it).
 - **`[worker] cow`**: the CoW template from a config file. It was `--cow` alone, and
   `--config` refuses other flags, so a configured server could not run it.
 - **Output guard** (`[server] output_guard = true`, `--output-guard`). A response that
@@ -82,6 +83,15 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Changed
 
+- **An application Askr runs is now watched for hanging, by default.** A `[server.app]`
+  / `[site.app]` from 1.10 is checked on `/up` every 10 s without any change to its
+  config. After 3 checks in a row with no answer, while it answers no requests either,
+  it is replaced (see *Hung applications are replaced* above). An application that
+  works sees no difference: a busy one that still answers requests is left alone. This
+  is a new key whose default is not the old behaviour, which
+  [STABILITY.md](docs/STABILITY.md) otherwise rules out. It was done on purpose, because
+  it only acts on an application that has already stopped serving.
+  `health_interval = 0` restores 1.10's behaviour.
 - **Cheaper compression and output guard**, measured with a Laravel Rust 0.2 app behind
   `[server.app]` on Linux. Askr's CPU per request:
   - **Brotli:** small responses take about half as long (4 KB of JSON: ~150 → ~80 µs).
@@ -95,9 +105,9 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 - **Broadcast events up to Pusher's 10 KB.** The shared-memory ring held channel names up
   to 64 bytes and events up to 3 KB, so an ordinary Laravel broadcast — a model with a few
   relations, or a long model channel name — was refused with `413`. Its slots are now
-  16 KB and page-aligned: channel names up to 200 bytes, and 10 KB of `data` with its
-  JSON escaping. A page is taken only when written, so a ring of small events costs about
-  4 MB, against 3.2 MB before.
+  16 KB and page-aligned: channel names up to 200 bytes (a Pusher subscription keeps
+  Pusher's 164), and 10 KB of `data` with its JSON escaping. A page is taken only when
+  written, so a ring of small events costs about 4 MB, against 3.2 MB before.
 - **Faster in front of an application that is its own HTTP server** (`upstream`,
   `[site.app]`, Laravel Rust). Measured on Linux with two workers in front of a minimal
   hyper server:
