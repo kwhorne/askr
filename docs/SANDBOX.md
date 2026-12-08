@@ -84,7 +84,9 @@ Or `--sandbox-hide /home --sandbox-hide /root …`.
   belong in separate Askr instances.
 
 What is hidden is fixed when the worker starts. A directory created later beside a
-hidden one is not readable until the workers roll.
+hidden one is not readable until the workers roll. A hidden path that doesn't exist yet
+is hidden where it would appear, as long as some directory above it exists: a file
+deleted and written again, or a directory created later, stays unreadable.
 
 ## Fail closed: `--sandbox-required`
 

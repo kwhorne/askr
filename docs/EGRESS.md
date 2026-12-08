@@ -179,7 +179,9 @@ it. A refused or limited call is logged as a warning.
 
 Write the new key to the file and reload (`systemctl reload askr`, `kill -HUP`, or
 `POST /api/reload`). The proxy reads every key file again. There's no restart, and
-requests already in flight finish with the key they had.
+requests already in flight finish with the key they had. Writing it in place, renaming
+a new file over it, or deleting and writing it again all keep it hidden from PHP, even
+from a worker that started while the file was missing.
 
 ## What it relies on
 

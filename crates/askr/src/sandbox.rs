@@ -325,10 +325,14 @@ fn readable_paths(hide: &[PathBuf], reallow: &[PathBuf]) -> Vec<PathBuf> {
 /// link into a hidden directory is not granted, and one that leads to an ancestor of a
 /// hidden path is left to the walk that reaches that directory itself — granting
 /// `/lib` whole, when it is a link to `/usr/lib`, would grant what is hidden under it.
-/// A hidden path that does not exist hides nothing.
+/// A hidden path that does not exist yet is hidden where it would appear: its directory
+/// is walked like any ancestor, so a key file deleted and written again, or a directory
+/// created later, is not readable either. (It used to hide nothing, and the directory
+/// around it was granted whole — a worker started while a key file was missing could
+/// read the key once it was back.)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn readable_except(root: &std::path::Path, hide: &[PathBuf]) -> Vec<PathBuf> {
-    let hide: Vec<PathBuf> = hide.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let hide: Vec<PathBuf> = hide.iter().filter_map(|p| hidden_at(p)).collect();
     let mut out = Vec::new();
     if let Ok(root) = root.canonicalize() {
         if !hide.iter().any(|h| root.starts_with(h)) {
@@ -336,6 +340,28 @@ pub fn readable_except(root: &std::path::Path, hide: &[PathBuf]) -> Vec<PathBuf>
         }
     }
     out
+}
+
+/// Where a hidden path is, for the walk: its real path, or, if it doesn't exist, the real
+/// path of its nearest ancestor that does, with the rest of the path after it. `None`
+/// only for a relative path, which `sandbox_hide` and `secret_file` never are.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn hidden_at(p: &std::path::Path) -> Option<PathBuf> {
+    if let Ok(real) = p.canonicalize() {
+        return Some(real);
+    }
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = p;
+    loop {
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+        if let Ok(real) = at.canonicalize() {
+            return Some(rest.iter().rev().fold(real, |acc, n| acc.join(n)));
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -809,9 +835,40 @@ mod tests {
         names.sort();
         assert_eq!(names, ["etc", "usr/bin", "usr/lib/ok"], "{got:?}");
 
-        // A hidden path that doesn't exist hides nothing.
+        // A hidden path that doesn't exist yet is hidden when it appears: what is around
+        // it is granted, and it is not, nor is what is created there later.
         let got = readable_except(&root, &[root.join("nope")]);
         assert_eq!(got.len(), 5, "{got:?}");
+        let got = readable_except(&root, &[root.join("usr/lib/new/key")]);
+        let mut names: Vec<String> = got
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&real)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "data",
+                "etc",
+                "home",
+                "usr/bin",
+                "usr/lib/ok",
+                "usr/lib/secret"
+            ],
+            "{got:?}"
+        );
+        std::fs::create_dir_all(root.join("usr/lib/new")).unwrap();
+        std::fs::write(root.join("usr/lib/new/key"), "k").unwrap();
+        let key = root.join("usr/lib/new/key").canonicalize().unwrap();
+        assert!(
+            !got.iter().any(|g| key.starts_with(g)),
+            "the key, once written, is inside something granted: {got:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

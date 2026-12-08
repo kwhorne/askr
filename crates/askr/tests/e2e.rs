@@ -3988,7 +3988,8 @@ fn the_egress_proxy_adds_a_key_php_cannot_read() {
         dir.clone(),
         &[(
             "index.php",
-            "<?php $k = @file_get_contents($_GET['f'] ?? ''); \
+            "<?php if (isset($_GET['pid'])) { echo getmypid(); exit; } \
+             $f = $_GET['f'] ?? ''; $k = $f === '' ? false : @file_get_contents($f); \
              echo $k === false ? 'unreadable' : 'read';",
         )],
         &r#"
@@ -4116,7 +4117,26 @@ rate = 3
     assert_eq!(narrow["refused"], 4, "{st}");
     assert_eq!(narrow["limited"], 1, "{st}");
 
-    // PHP can't read the key file where Landlock can hide it.
+    // PHP can't read the key file where Landlock can hide it — even from a worker that
+    // started while the file was gone, once the key is written back.
+    let pid = || {
+        get(s.port, "/?pid=1")
+            .body
+            .trim()
+            .parse::<i32>()
+            .unwrap_or(0)
+    };
+    let before = pid();
+    assert!(before > 0, "{}", s.log_contents());
+    unsafe { libc::kill(before, libc::SIGKILL) };
+    wait_for(
+        "a worker started without the key",
+        Duration::from_secs(10),
+        || {
+            let now = pid();
+            now > 0 && now != before
+        },
+    );
     std::fs::write(&key, "sk-egress-test-third").unwrap();
     let r = get(s.port, &format!("/?f={}", key.to_str().unwrap()));
     if cfg!(target_os = "linux") {

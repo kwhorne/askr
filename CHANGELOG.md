@@ -66,6 +66,13 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Security
 
+- **A key file missing when a worker started was readable once it was back** (Linux,
+  egress proxy and `sandbox_hide`). Landlock can only allow, so hiding a path means
+  granting everything around it, and a hidden path that didn't exist hid nothing: its
+  directory was granted whole. A worker that started (a reload, a crash, a recycle)
+  while a key file was being replaced by delete-and-write could read the new key.
+  A path that doesn't exist is now hidden where it would appear. Found by the egress
+  e2e test, which now starts a worker while the key is missing.
 - Dependencies updated past four RustSec advisories: `serde_json` 1.0.157
   (RUSTSEC-2026-0650, a stack overflow parsing untrusted JSON — Askr parses the frames
   WebSocket clients send to the Pusher endpoint, so one client could crash a worker;
