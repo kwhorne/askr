@@ -252,6 +252,8 @@ pub(super) struct Ctx<'a> {
     pub trusted_proxies: &'a [Cidr],
     pub max_body_size: usize,
     pub accept_encoding: &'a str,
+    /// The output guard is on: the upstream is asked for an uncompressed body.
+    pub guarded: bool,
 }
 
 /// Forward one request and return the upstream's response, or the error Askr answers in
@@ -712,6 +714,15 @@ fn request_headers(incoming: &HeaderMap, ctx: &Ctx<'_>) -> HeaderMap {
             out.insert(header::COOKIE, v);
         }
     }
+    // The output guard reads every response, and cannot read a compressed one. Askr
+    // compresses for the client itself (`compress_candidate`), so nothing is lost but
+    // the upstream's own work.
+    if ctx.guarded {
+        out.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
 
     if let Ok(v) = HeaderValue::from_str(ctx.authority) {
         if !ctx.authority.is_empty() {
@@ -782,7 +793,10 @@ async fn response(
 ) -> Response<ResBody> {
     let (mut parts, body) = resp.into_parts();
     let guard = crate::guard::get();
-    if let Some(hit) = guard.and_then(|g| g.scan_header_map(&parts.headers)) {
+    if let Some(hit) = guard
+        .as_ref()
+        .and_then(|g| g.scan_header_map(&parts.headers))
+    {
         crate::guard::report(&hit, host, path, false);
         return super::withheld();
     }
@@ -792,7 +806,8 @@ async fn response(
     }
     parts.version = Version::HTTP_11;
 
-    // A body the upstream compressed is bytes the guard cannot read. Counted, so the
+    // A body the upstream compressed is bytes the guard cannot read: it is asked for
+    // none (`request_headers`), and one that comes compressed anyway is counted, so the
     // status document says how much went by unread.
     let encoded = parts
         .headers
@@ -809,7 +824,7 @@ async fn response(
     // A body of known, modest size is read whole when the guard is on, so a secret in it
     // becomes a 500 rather than a 200 cut off midway. So is a small one to compress: in
     // one piece, and sent compressed only if that made it smaller.
-    let guard_len = guard.and(guard_candidate(&parts, head_request));
+    let guard_len = guard.as_ref().and(guard_candidate(&parts, head_request));
     let small = compress.filter(|&(_, len)| len <= COMPRESS_WHOLE);
     if let Some(len) = guard_len.or(small.map(|(_, len)| len)) {
         let bytes = match Limited::new(body, len as usize).collect().await {
@@ -822,7 +837,7 @@ async fn response(
                 );
             }
         };
-        if let Some(hit) = guard.and_then(|g| g.scan(&bytes)) {
+        if let Some(hit) = guard.as_ref().and_then(|g| g.scan(&bytes)) {
             crate::guard::report(&hit, host, path, false);
             return super::withheld();
         }
@@ -971,7 +986,26 @@ mod tests {
             trusted_proxies: trusted,
             max_body_size: 1024,
             accept_encoding: "",
+            guarded: false,
         }
+    }
+
+    /// With the output guard on, the upstream is asked for a body the guard can read;
+    /// without it, the client's `Accept-Encoding` goes through.
+    #[test]
+    fn a_guarded_request_asks_the_upstream_for_identity() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert(header::ACCEPT_ENCODING, "gzip, br".parse().unwrap());
+        let mut c = ctx("127.0.0.1:1", &[], false);
+        assert_eq!(
+            request_headers(&incoming, &c)[header::ACCEPT_ENCODING],
+            "gzip, br"
+        );
+        c.guarded = true;
+        assert_eq!(
+            request_headers(&incoming, &c)[header::ACCEPT_ENCODING],
+            "identity"
+        );
     }
 
     fn map(pairs: &[(&str, &str)]) -> HeaderMap {

@@ -5218,6 +5218,10 @@ class H(BaseHTTPRequestHandler):
             status, body = 200, try_read("/" + self.path[len("/try-read/"):])
         elif self.path.startswith("/try-connect/"):
             status, body = 200, try_connect(int(self.path[len("/try-connect/"):]))
+        elif self.path.startswith("/cat/"):
+            status, body = 200, open(os.path.join(base, self.path[len("/cat/"):]), "rb").read()
+        elif self.path.startswith("/env/"):
+            status, body = 200, os.environ.get(self.path[len("/env/"):], "").encode()
         elif self.path == "/up" and os.path.exists(os.path.join(base, "sick")):
             status, body = 500, b"database down"
         else:
@@ -5809,8 +5813,8 @@ fn a_reload_tells_open_websockets_to_go_away() {
 
 /// The output guard withholds a response that carries one of the application's secrets
 /// (from its `.env`) or the canary Askr planted — buffered ones become a 500 before a byte
-/// leaves, a streamed one is cut off at the chunk that holds it — and lets a value that is
-/// public by design (Stripe's publishable key) through.
+/// leaves, a streamed one is cut off before the secret, even one split between chunks —
+/// and lets a value that is public by design (Stripe's publishable key) through.
 #[test]
 fn the_output_guard_withholds_a_response_that_carries_a_secret() {
     const KEY: &str = "base64:Q2hlY2tUaGlzS2V5/IsNotReal+0123456789ab=";
@@ -5833,6 +5837,11 @@ while (askr_handle_request(function (array $r) use ($key, $pw): int {
             usleep(100000);
             echo 'then ', $pw;
             return 200;
+        case 'split':
+            echo str_repeat('a', 4000), 'pw: ', substr($pw, 0, 10); flush();
+            usleep(100000);
+            echo substr($pw, 10);
+            return 200;
         default: echo 'ordinary page {PUBLIC}'; return 200;
     }
 })) {}
@@ -5840,7 +5849,8 @@ while (askr_handle_request(function (array $r) use ($key, $pw): int {
     .replace("{KEY}", KEY)
     .replace("{PW}", PW)
     .replace("{PUBLIC}", PUBLIC);
-    let env = format!("APP_KEY={KEY}\nDB_PASSWORD=\"{PW}\"\nSTRIPE_KEY={PUBLIC}\n");
+    // A comment after a quoted value, as `.env` files have: the value is still read.
+    let env = format!("APP_KEY={KEY}\nDB_PASSWORD=\"{PW}\" # the database\nSTRIPE_KEY={PUBLIC}\n");
     let s = Server::start(
         "output-guard",
         &[
@@ -5897,13 +5907,23 @@ listen = "127.0.0.1:{ADMIN}"
         "the transfer was failed, not completed"
     );
 
+    // A secret split by a flush: the end of the first chunk could be its start, so it
+    // waits for the second, which shows that it is.
+    let r = get(s.port, "/?case=split");
+    assert!(r.body.contains("aaaa"), "{}", r.body);
+    assert!(
+        !r.body.contains(&PW[..10]),
+        "not even the start of it: {}",
+        r.body
+    );
+
     let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
     let g = &status["output_guard"];
     assert_eq!(
         g["secrets"], 2,
         "APP_KEY and DB_PASSWORD, not STRIPE_KEY: {g}"
     );
-    assert_eq!(g["withheld"], 4, "{g}");
+    assert_eq!(g["withheld"], 5, "{g}");
     assert_eq!(g["canary"], 1, "{g}");
 
     let log = s.log_contents();
@@ -5915,6 +5935,46 @@ listen = "127.0.0.1:{ADMIN}"
         !log.contains(PW) && !log.contains("IsNotReal"),
         "names, never values: {log}"
     );
+}
+
+/// A cached ESI shell is assembled per request, and what its fragments print is scanned
+/// each time, not only when the shell was stored.
+#[test]
+fn the_output_guard_reads_fragments_assembled_into_a_cached_page() {
+    const PW: &str = "esi-guard-database-password";
+    let app = r#"<?php
+$uri = strtok($_SERVER['REQUEST_URI'] ?? '/', '?');
+if ($uri === '/_esi/user') {
+    echo file_exists(__DIR__ . '/leak') ? 'debug: {PW}' : 'hello';
+    exit;
+}
+header('Askr-Cache: 300');
+header('Askr-ESI: on');
+echo 'page <esi:include src="/_esi/user"/>';
+"#
+    .replace("{PW}", PW);
+    let s = Server::start(
+        "guard-esi",
+        &[
+            ("index.php", &app),
+            ("../.env", &format!("DB_PASSWORD={PW}\n")),
+        ],
+        r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+output_guard = true
+[cache]
+response_slots = 64
+"#,
+    );
+    let a = get(s.port, "/");
+    assert_eq!((a.status, a.body.as_str()), (200, "page hello"));
+    std::fs::write(s.dir.join("app/leak"), "").unwrap();
+    let b = get(s.port, "/");
+    assert_eq!(b.status, 500, "{}", b.body);
+    assert!(!b.body.contains(PW), "{}", b.body);
 }
 
 /// The output guard reads an upstream's responses too. One of known, modest length is
@@ -5943,9 +6003,22 @@ listen = "127.0.0.1:{ADMIN}"
     );
     s.wait_admin();
 
-    let ok = request_with_body(s.port, "POST", "/echo", &[], "hello");
+    // The upstream is asked for a body the guard can read, whatever the client takes.
+    let ok = request_with_body(
+        s.port,
+        "POST",
+        "/echo",
+        &[("Accept-Encoding", "gzip, br")],
+        "hello",
+    );
     assert_eq!(ok.status, 200);
     assert!(ok.body.contains("BODY:hello"), "{}", ok.body);
+    let head = ok.body.to_ascii_lowercase();
+    assert!(
+        head.contains("accept-encoding: identity") && !head.contains("gzip"),
+        "{}",
+        ok.body
+    );
 
     let leak = request_with_body(s.port, "POST", "/echo", &[], &format!("pw={PW}"));
     assert_eq!(leak.status, 500, "{}", leak.body);
@@ -5962,6 +6035,79 @@ listen = "127.0.0.1:{ADMIN}"
         "{g}"
     );
     up.stop();
+}
+
+/// The output guard knows the secrets of an application Askr runs: those in the `env`
+/// Askr gives it, and those in its `.env` — the new ones once a deploy of that
+/// application alone has swapped to a build with another `.env`, though the PHP workers
+/// that read its responses did not roll.
+#[test]
+fn the_output_guard_follows_an_app_askr_runs() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    const FROM_CONFIG: &str = "whsec_given_by_askr_config_0123";
+    let key = |v: &str| format!("base64:Zm9yLXRoZS1yZWxlYXNlLW51bWJlci{v}xMjM0NTY3ODk=");
+    let dir = unique_dir("guard-app");
+    let shop = dir.join("shop");
+    let log = dir.join("fake.log");
+    for v in ["1", "2"] {
+        let rel = fake_release(&shop, v, &[]);
+        std::fs::write(rel.join(".env"), format!("APP_KEY={}\n", key(v))).unwrap();
+    }
+    point_current(&shop, "1");
+    let s = Server::start_in(
+        dir.clone(),
+        &[("index.php", "<?php\n")],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+output_guard = true
+
+[[site]]
+hosts = ["shop.test"]
+root = "{SHOP}/current/public"
+[site.app]
+command = "fake-app"
+env = { FAKE_LOG = "{LOG}", STRIPE_WEBHOOK_SECRET = "{SECRET}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{SHOP}", shop.to_str().unwrap())
+        .replace("{LOG}", log.to_str().unwrap())
+        .replace("{SECRET}", FROM_CONFIG),
+    );
+    let at = |path: &str| request(s.port, "GET", path, &[("Host", "shop.test")]);
+    let r = at("/");
+    assert!(
+        r.body.starts_with("version=1"),
+        "{}\n{}",
+        r.body,
+        s.log_contents()
+    );
+
+    let r = at("/env/STRIPE_WEBHOOK_SECRET");
+    assert_eq!(r.status, 500, "a secret from the config: {}", r.body);
+    let r = at("/cat/.env");
+    assert_eq!(r.status, 500, "a secret from .env: {}", r.body);
+
+    point_current(&shop, "2");
+    let r = request(s.admin, "POST", "/api/reload?app=shop.test", &[]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for("the new build", Duration::from_secs(10), || {
+        at("/").body.starts_with("version=2")
+    });
+    let r = at("/cat/.env");
+    assert_eq!(
+        r.status, 500,
+        "the new build's key, after a deploy that did not roll the workers: {}",
+        r.body
+    );
+    assert!(!r.body.contains(&key("2")));
 }
 
 /// An application Askr runs under `sandbox_write` and `sandbox_connect` writes only where

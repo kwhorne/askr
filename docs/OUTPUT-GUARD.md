@@ -15,8 +15,10 @@ Or `askr serve --output-guard`.
 
 - **The application's secrets.** Askr reads them where Laravel does: the process
   environment first, then the `.env` of each application it serves (the directory above
-  each `root`, `[worker] app_base`, and each `[server.app]`/`[site.app]` `dir`). A variable
-  counts as a secret by its name:
+  each `root`, `[worker] app_base`, and each `[server.app]`/`[site.app]` `dir`) — quoted
+  values, comments after them and multi-line values (a PEM key) as Laravel reads them —
+  and the `env` Askr gives each `[server.app]`/`[site.app]`. A variable counts as a
+  secret by its name:
 
   | Guarded | Not guarded by name |
   | --- | --- |
@@ -46,6 +48,11 @@ Or `askr serve --output-guard`.
   (`AKIA…`) is not among them — it is an identifier, not the secret, and AWS's own
   documentation prints example ones.
 
+The workers read these when they start, so a deploy that rolls them (`askr reload`,
+SIGHUP) brings the new values. A deploy of one application Askr runs
+(`POST /api/reload?app=NAME`) does not roll them; they read the values again when its new
+build starts serving, and when one restarts after a crash.
+
 Each value is looked for as written, JSON-escaped (`json_encode` writes `/` as `\/`) and
 HTML-escaped (Blade's `{{ }}`), and `APP_KEY` also without its `base64:` prefix. Values
 shorter than 16 characters are not guarded — a short password also occurs in ordinary text
@@ -56,9 +63,10 @@ shorter than 16 characters are not guarded — a short password also occurs in o
 | Response | What the client gets |
 | --- | --- |
 | Buffered (the usual PHP response) | `500 Internal Server Error`, before a byte of the original leaves. It is not cached. |
-| Streamed (`flush()` in worker mode, an upstream body larger than 1 MB or of unknown length) | The status and headers are already sent, so the transfer is cut off at the chunk that holds the value. The client sees a truncated response, not the secret. |
+| Streamed (`flush()` in worker mode, an upstream body larger than 1 MB or of unknown length) | The status and headers are already sent, so the transfer is cut off at the chunk that holds the value. The client sees a truncated response, not the secret — nor its start: when a chunk ends with what could begin one, those few bytes wait for the next chunk (or the end of the body) to show whether it is. |
 | From an upstream, known length up to 1 MB | Read whole, then `500` as for PHP. |
 | A header carries it | `500`. |
+| A cached page with ESI fragments | Each request's assembly is scanned, fragments and all: `500`. |
 
 The client is told nothing about why. The log says, by name, never by value:
 
@@ -74,8 +82,10 @@ ERROR output guard: the CANARY was in a response — something printed the whole
 ```
 
 `secrets` is how many variables are guarded. `canary` above 0 means investigate.
-`unscanned` counts upstream responses the guard could not read because the upstream
-compressed them (Laravel Rust does not compress; Askr compresses after the scan).
+`unscanned` counts upstream responses the guard could not read because they came
+compressed. With the guard on, Askr asks the upstream for an uncompressed body
+(`Accept-Encoding: identity`) and compresses for the client itself after the scan, so this
+stays at 0 unless an upstream compresses regardless of what it was asked.
 
 ## What it is not
 

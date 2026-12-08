@@ -99,20 +99,25 @@ pub struct App {
 
 // --- the port table, shared with the web workers --------------------------------------
 
-type Ports = [AtomicU32; MAX_APPS];
-static PORTS: AtomicPtr<Ports> = AtomicPtr::new(std::ptr::null_mut());
+/// The table the web workers read: each slot's port, and a count of the builds that
+/// have started serving, so a worker knows when an application's `.env` may have changed.
+struct Shared {
+    ports: [AtomicU32; MAX_APPS],
+    swaps: AtomicU64,
+}
+static SHARED: AtomicPtr<Shared> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Map the port table. In the master, before the first fork, so every worker shares it.
 pub fn init() {
-    if !PORTS.load(Ordering::SeqCst).is_null() {
+    if !SHARED.load(Ordering::SeqCst).is_null() {
         return;
     }
     // SAFETY: an anonymous shared mapping, zero-filled; all-zero is a valid table
-    // (no application running).
+    // (no application running, no swap yet).
     let p = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            std::mem::size_of::<Ports>(),
+            std::mem::size_of::<Shared>(),
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED | libc::MAP_ANON,
             -1,
@@ -123,24 +128,35 @@ pub fn init() {
         tracing::error!("managed apps: mmap failed; their sites will answer 503");
         return;
     }
-    PORTS.store(p as *mut Ports, Ordering::SeqCst);
+    SHARED.store(p as *mut Shared, Ordering::SeqCst);
+}
+
+fn shared() -> Option<&'static Shared> {
+    let p = SHARED.load(Ordering::Acquire);
+    // SAFETY: mapped once and never unmapped.
+    (!p.is_null()).then(|| unsafe { &*p })
 }
 
 /// The port the application in `slot` serves on now, or 0 while none does.
 pub fn port(slot: usize) -> u16 {
-    let p = PORTS.load(Ordering::Acquire);
-    if p.is_null() || slot >= MAX_APPS {
-        return 0;
+    match shared() {
+        Some(s) if slot < MAX_APPS => s.ports[slot].load(Ordering::Acquire) as u16,
+        _ => 0,
     }
-    // SAFETY: mapped once and never unmapped.
-    unsafe { (*p)[slot].load(Ordering::Acquire) as u16 }
+}
+
+/// How many times a build of any application has started serving. A process that starts
+/// reads its `.env` then, so what the output guard looks for may have changed with it.
+pub fn swaps() -> u64 {
+    shared().map_or(0, |s| s.swaps.load(Ordering::Acquire))
 }
 
 fn publish(slot: usize, port: u16) {
-    let p = PORTS.load(Ordering::Acquire);
-    if !p.is_null() && slot < MAX_APPS {
-        // SAFETY: as above.
-        unsafe { (*p)[slot].store(u32::from(port), Ordering::Release) };
+    if let Some(s) = shared().filter(|_| slot < MAX_APPS) {
+        s.ports[slot].store(u32::from(port), Ordering::Release);
+        if port != 0 {
+            s.swaps.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }
 

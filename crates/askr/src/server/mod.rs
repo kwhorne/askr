@@ -417,7 +417,7 @@ pub async fn run(
     draining: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let pusher_enabled = config.pusher;
-    crate::guard::init(&config.output_guard, &crate::guard::env_dirs(&config));
+    crate::guard::init(&config.output_guard, crate::guard::sources(&config));
     let access = open_access_log(config.access_log.as_deref());
     let traffic = open_access_log(config.traffic_log.as_deref());
     let shadow = config
@@ -894,6 +894,7 @@ where
                     trusted_proxies: &config.trusted_proxies,
                     max_body_size: config.max_body_size,
                     accept_encoding: &accept_encoding,
+                    guarded: crate::guard::get().is_some(),
                 },
             )
             .await;
@@ -1008,6 +1009,14 @@ where
             let response = if esi_requested(&c.headers) && crate::esi::has_tags(&c.body) {
                 let expanded =
                     esi_expand(&rt, &host, docroot, front_controller, peer, c.body).await;
+                // The shell was scanned before it was stored; the fragments are new.
+                if crate::guard::get()
+                    .is_some_and(|g| guard_hit(&g, &c.headers, &expanded, &host, req.uri().path()))
+                {
+                    let response = withheld();
+                    finish(&rt, &response, t_start, 0);
+                    return Ok(response);
+                }
                 build_response(
                     askr_php::Response {
                         status: c.status,
@@ -1365,7 +1374,7 @@ where
         // is stored nowhere and compared with nothing.
         Ok(Reply::Buffered(resp))
             if crate::guard::get().is_some_and(|g| {
-                guard_hit(g, &resp.headers, &resp.body, &host, parts.uri.path())
+                guard_hit(&g, &resp.headers, &resp.body, &host, parts.uri.path())
             }) =>
         {
             drop(resp);
@@ -1458,7 +1467,7 @@ where
                     esi_expand(&rt, &host, docroot, front_controller, peer, resp.body).await;
                 // The fragments are PHP's output too, assembled after the scan above.
                 esi_withheld = crate::guard::get().is_some_and(|g| {
-                    guard_hit(g, &resp.headers, &resp.body, &host, parts.uri.path())
+                    guard_hit(&g, &resp.headers, &resp.body, &host, parts.uri.path())
                 });
                 resp
             } else {
@@ -1874,7 +1883,7 @@ fn stream_response(
     (host, path): (&str, &str),
 ) -> Response<ResBody> {
     let guard = crate::guard::get();
-    if let Some(hit) = guard.and_then(|g| g.scan_response(&headers, b"")) {
+    if let Some(hit) = guard.as_ref().and_then(|g| g.scan_response(&headers, b"")) {
         crate::guard::report(&hit, host, path, false);
         return withheld();
     }

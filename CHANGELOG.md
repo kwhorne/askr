@@ -9,10 +9,14 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 - **Output guard** (`[server] output_guard = true`, `--output-guard`). A response that
   carries one of the application's secrets — `APP_KEY`, `*_PASSWORD`, `*_SECRET`, … read
-  from the environment and each application's `.env`, as written, JSON- or HTML-escaped —
-  or the canary Askr plants in the environment (`ASKR_CANARY`) is withheld: a buffered one
-  becomes a 500 before a byte leaves, a streamed one is cut off at the chunk that holds
-  it. PHP and upstream responses alike. `output_guard_env` names more variables,
+  from the environment, each application's `.env` (as Laravel reads it: quotes, comments,
+  multi-line values) and the `env` of each application Askr runs; looked for as written,
+  JSON- or HTML-escaped — or the canary Askr plants in the environment (`ASKR_CANARY`) is
+  withheld: a buffered one becomes a 500 before a byte leaves, a streamed one is cut off
+  before the secret, even one split between chunks. PHP, upstream and cached ESI
+  responses alike; upstreams are asked for uncompressed bodies so that they can be read,
+  and Askr compresses after the scan. A deploy of one application Askr runs brings its
+  new values without rolling the workers. `output_guard_env` names more variables,
   `output_guard_patterns` adds well-known key shapes. Logged by name, never by value, and
   counted in `/api/status` under `output_guard`. See [docs/OUTPUT-GUARD.md](docs/OUTPUT-GUARD.md).
 - **A Landlock sandbox for applications Askr runs** (`[server.app]` / `[site.app]`):
