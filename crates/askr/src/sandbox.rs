@@ -236,9 +236,17 @@ pub fn restrict_outside(config: &crate::server::Config) {
         write_paths: Vec::new(),
         hide: keys,
         reallow: worker_reallow(config),
-        connect: config.sandbox_connect.clone(),
+        // Learning must see where it connects, not refuse it.
+        connect: if config.sandbox_learn.is_some() {
+            Vec::new()
+        } else {
+            config.sandbox_connect.clone()
+        },
         required: false,
     };
+    if cfg.hide.is_empty() && cfg.connect.is_empty() {
+        return;
+    }
     let (hidden, connect) = landlock_outside(&cfg);
     if !cfg.connect.is_empty() && connect {
         if let Some(m) = crate::metrics::Metrics::get() {
