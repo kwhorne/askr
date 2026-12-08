@@ -125,6 +125,14 @@ impl Upstream {
     /// `http://host:port`; `https://` and paths are refused rather than ignored, because
     /// Askr would otherwise send plain HTTP somewhere the operator expected TLS, or drop
     /// a path prefix the application needs.
+    /// The ports of its targets, which a worker held to `sandbox_connect` must reach.
+    pub fn ports(&self) -> Vec<u16> {
+        self.targets
+            .iter()
+            .filter_map(|t| t.rsplit_once(':')?.1.parse().ok())
+            .collect()
+    }
+
     pub fn new(targets: &[String], timeout_secs: u64, retry_secs: u64) -> Result<Self, String> {
         if targets.is_empty() {
             return Err("upstream needs at least one address".into());

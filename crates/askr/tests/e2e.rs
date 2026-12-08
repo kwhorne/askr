@@ -6668,6 +6668,148 @@ listen = "127.0.0.1:{ADMIN}"
     drop((allowed, denied));
 }
 
+/// `sandbox_connect` for the PHP workers: PHP connects to a port it lists and to no
+/// other, and so does a `[[sidecar]]` beside it, while the workers still reach what Askr
+/// itself connects to — an upstream, and an application Askr runs, also after a deploy
+/// moved it to a new port (from `app_ports`). Linux with Landlock ABI 4 only.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_workers_connect_only_where_sandbox_connect_lets_them() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("sandbox-connect");
+    let shop = dir.join("shop");
+    let log = dir.join("fake.log");
+    fake_release(&shop, "1", &[]);
+    fake_release(&shop, "2", &[]);
+    point_current(&shop, "1");
+    let allowed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (a, b) = (
+        allowed.local_addr().unwrap().port(),
+        denied.local_addr().unwrap().port(),
+    );
+    let echo = EchoUpstream::start(free_port());
+    // A sidecar that tries both ports once, says how it went, and stays up.
+    let probe = dir.join("probe.sh");
+    let out = dir.join("probe.out");
+    std::fs::write(
+        &probe,
+        format!(
+            "#!/bin/bash\nr=\"\"\nfor p in {a} {b}; do\n  if (echo > /dev/tcp/127.0.0.1/$p) 2>/dev/null; \
+             then r=\"$r $p:open\"; else r=\"$r $p:denied\"; fi\ndone\necho \"$r\" > {out}\nexec sleep 300\n",
+            out = out.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let s = Server::start_in(
+        dir.clone(),
+        &[(
+            "index.php",
+            "<?php $f = @fsockopen('127.0.0.1', (int) $_GET['port'], $errno, $errstr, 2); \
+             echo $f ? 'connected' : \"refused $errno\";",
+        )],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+sandbox_connect = [{ALLOWED}]
+
+[queue]
+root = "{ROOT}"
+
+[[sidecar]]
+command = "{PROBE}"
+
+[[site]]
+hosts = ["shop.test"]
+root = "{SHOP}/current/public"
+[site.app]
+command = "fake-app"
+env = { FAKE_LOG = "{LOG}" }
+
+[[site]]
+hosts = ["up.test"]
+root = "{ROOT}"
+upstream = "127.0.0.1:{ECHO}"
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{ALLOWED}", &a.to_string())
+        .replace("{PROBE}", probe.to_str().unwrap())
+        .replace("{SHOP}", shop.to_str().unwrap())
+        .replace("{LOG}", log.to_str().unwrap())
+        .replace("{ECHO}", &echo.port.to_string()),
+    );
+    s.wait_admin();
+    let status = || -> serde_json::Value { serde_json::from_str(&s.admin_status()).unwrap() };
+    let st = status();
+    let connect: Vec<u64> = st["sandbox"]["connect"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_u64().unwrap())
+        .collect();
+    for p in [u64::from(a), u64::from(echo.port), 19200, 19263] {
+        assert!(connect.contains(&p), "{p} not in {connect:?}");
+    }
+    assert!(!connect.contains(&u64::from(b)), "{connect:?}");
+    let php = |port: u16| get(s.port, &format!("/?port={port}")).body;
+    wait_for("a worker", Duration::from_secs(10), || !php(a).is_empty());
+    if st["sandbox"]["connect_enforced"].as_u64().unwrap_or(0) == 0 && php(b) == "connected" {
+        eprintln!("skipped: this kernel can't restrict connections (Landlock ABI 4, Linux 6.7)");
+        return;
+    }
+
+    assert_eq!(php(a), "connected", "{}", s.log_contents());
+    assert_eq!(
+        php(b),
+        "refused 13",
+        "EACCES to a port not in sandbox_connect"
+    );
+
+    // The sidecar is held to the same ports.
+    wait_for("the sidecar's probe", Duration::from_secs(10), || {
+        out.exists()
+    });
+    let probed = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(probed.trim(), format!("{a}:open {b}:denied"), "{probed}");
+
+    // What Askr connects to itself: the upstream, and the application on a port from
+    // the range — and again after a deploy moved it.
+    let at = |host: &str, path: &str| request(s.port, "GET", path, &[("Host", host)]);
+    assert_eq!(at("up.test", "/x").status, 200, "{}", s.log_contents());
+    wait_for("the application", Duration::from_secs(10), || {
+        at("shop.test", "/").body.starts_with("version=1")
+    });
+    let port = |r: Resp| r.body.trim().parse::<u16>().unwrap();
+    let first = port(at("shop.test", "/env/SERVER_PORT"));
+    assert!((19200..=19263).contains(&first), "{first}");
+    point_current(&shop, "2");
+    let r = request(s.admin, "POST", "/api/reload?app=shop.test", &[]);
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for("the new build", Duration::from_secs(10), || {
+        at("shop.test", "/").body.starts_with("version=2")
+    });
+    let second = port(at("shop.test", "/env/SERVER_PORT"));
+    assert!((19200..=19263).contains(&second), "{second}");
+    assert_ne!(first, second);
+    assert!(
+        status()["sandbox"]["connect_enforced"].as_u64().unwrap() >= 2,
+        "the worker and the sidecar: {}",
+        status()["sandbox"]
+    );
+    drop((allowed, denied));
+    echo.stop();
+}
+
 /// `sandbox_hide` for the PHP workers: the hidden directory and other processes'
 /// environments are unreadable, while the application, a shared `.env` it links to and
 /// the rest of the system are not. Linux with Landlock only.

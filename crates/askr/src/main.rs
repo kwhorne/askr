@@ -355,6 +355,13 @@ enum Command {
         #[arg(long)]
         sandbox_hide: Vec<PathBuf>,
 
+        /// Landlock: the workers may connect only to this TCP port (repeatable, e.g.
+        /// 5432 for the database). Askr adds the ports it needs itself. By port only:
+        /// any host on an allowed port is reachable, and UDP (DNS) is not restricted.
+        /// Needs Linux 6.7. Implies --sandbox.
+        #[arg(long)]
+        sandbox_connect: Vec<u16>,
+
         /// Withhold any response that contains one of the application's secrets
         /// (APP_KEY, *_PASSWORD, *_SECRET, … from the environment and .env) or the
         /// canary Askr plants in the environment. See docs/OUTPUT-GUARD.md.
@@ -594,6 +601,7 @@ fn main() -> anyhow::Result<()> {
             sandbox_write,
             sandbox_required,
             sandbox_hide,
+            sandbox_connect,
             output_guard,
             pusher,
             pusher_secret,
@@ -690,6 +698,9 @@ fn main() -> anyhow::Result<()> {
                         sandbox_required,
                         sandbox_write,
                         sandbox_hide,
+                        sandbox_connect,
+                        // Config-file only: the CLI runs no application of its own.
+                        app_ports: None,
                         output_guard,
                         // Config-file only.
                         output_guard_env: Vec::new(),
@@ -781,6 +792,17 @@ fn main() -> anyhow::Result<()> {
                     site: Vec::new(),
                     unknown_keys: Vec::new(),
                 };
+                anyhow::ensure!(
+                    !file.server.sandbox_connect.contains(&0),
+                    "--sandbox-connect: 0 is not a port"
+                );
+                let sandbox_connect = if file.server.sandbox_connect.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut needed = config::telemetry_ports();
+                    needed.extend(file.server.shadow_to.as_deref().and_then(config::url_port));
+                    config::worker_connect(&file.server.sandbox_connect, needed)
+                };
                 file.assemble(config::Checked {
                     listen,
                     sidecar_docroot: docroot.clone(),
@@ -796,6 +818,8 @@ fn main() -> anyhow::Result<()> {
                     max_body_size: max_body_size_n,
                     admin_listen: admin,
                     acme_http: Some(acme_http),
+                    sandbox_connect,
+                    app_ports: None,
                 })
             };
             if let Some(w) = config::l2_sharing_warning(&r.config, &config::l2_backends()) {
@@ -821,6 +845,22 @@ fn main() -> anyhow::Result<()> {
                     still_readable = %list(&sandbox::worker_reallow(&r.config)),
                     "sandbox: the workers can't read the hidden paths or other processes' \
                      /proc entries; what they need stays readable"
+                );
+            }
+            if !r.config.sandbox_connect.is_empty() {
+                let ports = r
+                    .config
+                    .sandbox_connect
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tracing::info!(
+                    ports = %ports,
+                    app_ports = ?r.config.app_ports,
+                    "sandbox: the workers, queue workers, scheduler and sidecars may connect \
+                     only to these TCP ports (sandbox_connect, and what Askr needs itself). By \
+                     port, not address; UDP and DNS are not restricted"
                 );
             }
             // What the workers hide: `sandbox_hide` and the egress key directories.

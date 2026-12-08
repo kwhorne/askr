@@ -454,24 +454,6 @@ pub fn hidden(settings: Option<&Settings>) -> Vec<PathBuf> {
     settings.map(Settings::secret_dirs).unwrap_or_default()
 }
 
-/// Hide the key files from this process, which runs the application's code without the
-/// worker sandbox: a worker with `sandbox` off, a queue worker, the scheduler, a
-/// `[[sidecar]]` command. With `required`, a process that can't have them hidden exits
-/// rather than run.
-pub fn hide_here(config: &crate::server::Config) {
-    let Some(e) = &config.egress else {
-        return;
-    };
-    let hidden = crate::sandbox::hide_only(e.secret_dirs(), crate::sandbox::worker_reallow(config));
-    if !hidden && e.required {
-        tracing::error!(
-            "[egress] required = true, and the key files could not be hidden from this \
-             process — refusing to run"
-        );
-        std::process::exit(78);
-    }
-}
-
 /// Where a key file must not be, refused at startup with where to put it instead:
 ///
 /// * inside something PHP or an application must read (`readable`), or that an

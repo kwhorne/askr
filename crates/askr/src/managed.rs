@@ -31,7 +31,9 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1106,14 +1108,51 @@ impl Running {
     }
 }
 
+/// `app_ports`: the range the applications' ports come from, when it is not the kernel's
+/// (see [`free_port`]). Set once, in the master, before any application starts.
+static PORT_RANGE: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
+/// Where the next search of `PORT_RANGE` starts: past the port taken last, so a build
+/// that just let a port go does not get it straight back.
+static NEXT_PORT: AtomicUsize = AtomicUsize::new(0);
+
+/// Take the applications' ports from `lo..=hi` instead of the kernel's ephemeral range.
+pub fn set_port_range(range: (u16, u16)) {
+    let _ = PORT_RANGE.set(range);
+}
+
 /// A loopback port nothing holds right now. The application binds it itself — Laravel
 /// Rust takes an address, not a socket — so another process could take it in between;
 /// then `/up` never answers from *this* application, the start fails, and the next try
 /// picks another port.
+///
+/// From `app_ports` when it is set: workers whose connections are restricted may reach
+/// those ports and no others, and an application moves to a new port with every start,
+/// deploy and restart, while the workers' rules are fixed when they start.
 fn free_port() -> std::io::Result<u16> {
-    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port())
+    match PORT_RANGE.get() {
+        Some(&(lo, hi)) => free_port_in(lo, hi, &NEXT_PORT),
+        None => Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port()),
+    }
+}
+
+/// The first port in `lo..=hi` nothing holds, searching from `next` round the range.
+fn free_port_in(lo: u16, hi: u16, next: &AtomicUsize) -> std::io::Result<u16> {
+    let n = usize::from(hi - lo) + 1;
+    let start = next.load(Ordering::Relaxed) % n;
+    for i in 0..n {
+        let k = (start + i) % n;
+        let port = lo + k as u16;
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            next.store(k + 1, Ordering::Relaxed);
+            return Ok(port);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        format!("no free port in app_ports {lo}-{hi}"),
+    ))
 }
 
 /// Start one of the application's processes in `dir`. `port` makes it the HTTP server.
@@ -1365,6 +1404,27 @@ fn describe(status: libc::c_int) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// `app_ports`: a port nothing holds, from the range only, the next search starting
+    /// past the port taken last; and a clear error when the range is full.
+    #[test]
+    fn an_app_port_comes_from_the_range() {
+        let (lo, hi) = (41730, 41733);
+        let next = AtomicUsize::new(0);
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, lo)).unwrap();
+        let a = free_port_in(lo, hi, &next).unwrap();
+        assert_eq!(a, lo + 1, "the held port is skipped");
+        let b = free_port_in(lo, hi, &next).unwrap();
+        assert_eq!(b, lo + 2, "a port just given out is not given again first");
+        let _rest: Vec<TcpListener> = (lo + 1..=hi)
+            .map(|p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).unwrap())
+            .collect();
+        let e = free_port_in(lo, hi, &next).unwrap_err();
+        assert!(e.to_string().contains("41730-41733"), "{e}");
+        drop(held);
+        assert_eq!(free_port_in(lo, hi, &next).unwrap(), lo);
+    }
+
     use super::*;
 
     #[test]

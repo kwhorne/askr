@@ -79,7 +79,9 @@ queue   = 1
 can't both be set on the same server or site. `--cow` can't run applications.
 
 **How it starts.** Askr runs the `release` commands, then starts the binary with
-`SERVER_HOST=127.0.0.1`, `SERVER_PORT` set to a free port, and `APP_BASE_PATH`. It asks
+`SERVER_HOST=127.0.0.1`, `SERVER_PORT` set to a free port (from `[server] app_ports`
+when that is set, or with the workers' [`sandbox_connect`](SANDBOX.md#limit-where-the-workers-connect)),
+and `APP_BASE_PATH`. It asks
 `/up` every 100 ms until it gets an answer below 500, and only then sends traffic to it.
 After that it starts the queue workers and the scheduler. The probe sends the site's first
 host as `Host` (`localhost` for `[server.app]`), and a `400` from the trusted-host check

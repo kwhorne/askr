@@ -24,6 +24,10 @@ pub struct SandboxConfig {
     /// [`worker_reallow`]).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub reallow: Vec<PathBuf>,
+    /// `sandbox_connect` with the ports Askr adds: the only TCP ports the process may
+    /// connect to. Empty: connections are not restricted.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub connect: Vec<u16>,
     /// Refuse to serve unless the sandbox actually applied.
     ///
     /// Without this the sandbox is advisory: a kernel without Landlock, a container
@@ -54,6 +58,8 @@ pub struct Report {
     pub landlock_partial: bool,
     /// The kernel's own Landlock ABI, 0 when it has none or nothing was asked of it.
     pub kernel_abi: u8,
+    /// TCP connections are restricted to `connect` (Landlock ABI 4, Linux 6.7).
+    pub connect: bool,
 }
 
 /// What `report` fails to deliver against `cfg` — `None` when the sandbox is whole.
@@ -77,12 +83,19 @@ pub fn shortfall(cfg: &SandboxConfig, report: &Report) -> Option<String> {
     if (!cfg.write_paths.is_empty() || !cfg.hide.is_empty()) && report.landlock_abi.is_none() {
         missing.push("landlock (the filesystem is not restricted)");
     }
+    if !cfg.connect.is_empty() && !report.connect {
+        missing.push(CONNECT_NEEDS);
+    }
     if missing.is_empty() {
         None
     } else {
         Some(missing.join("; "))
     }
 }
+
+/// What a kernel without Landlock's network rules leaves out.
+const CONNECT_NEEDS: &str =
+    "sandbox_connect (restricting TCP connections needs Landlock ABI 4, Linux 6.7)";
 
 /// Write rules enforced on a kernel that can't refuse truncating (Landlock before ABI 3):
 /// a file outside the write paths can still be emptied, though not written. Warned
@@ -139,6 +152,9 @@ fn attest(report: &Report) {
             m.sandbox_landlock.fetch_add(1, Ordering::Relaxed);
             m.sandbox_landlock_abi.store(abi as u64, Ordering::Relaxed);
         }
+        if report.connect {
+            m.sandbox_connect.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -149,9 +165,27 @@ pub fn apply(cfg: &SandboxConfig) -> Report {
     let mut report = Report::default();
     // Landlock is opt-in via write paths or hidden paths — a wrong allowlist would
     // break the app, so we only restrict the filesystem when the operator asks.
-    if !cfg.write_paths.is_empty() || !cfg.hide.is_empty() {
+    if !cfg.write_paths.is_empty() || !cfg.hide.is_empty() || !cfg.connect.is_empty() {
         report.kernel_abi = kernel_abi();
-        match landlock_restrict(cfg) {
+        let fs = !cfg.write_paths.is_empty() || !cfg.hide.is_empty();
+        let enforced = landlock_restrict(cfg);
+        if let Ok(Enforced::Fully | Enforced::Partially) = enforced {
+            report.connect = !cfg.connect.is_empty() && report.kernel_abi >= 4;
+            if report.connect {
+                tracing::info!(
+                    ports = ?cfg.connect,
+                    "landlock: TCP connections restricted to these ports"
+                );
+            } else if !cfg.connect.is_empty() {
+                tracing::warn!(
+                    kernel_abi = report.kernel_abi,
+                    "landlock: {CONNECT_NEEDS}; not applied"
+                );
+            }
+        }
+        match enforced {
+            // The network part alone says nothing about the filesystem.
+            Ok(_) if !fs => {}
             Ok(Enforced::Fully) => {
                 report.landlock_abi = Some(LANDLOCK_ABI);
                 tracing::info!(
@@ -187,30 +221,63 @@ pub fn apply(cfg: &SandboxConfig) -> Report {
     report
 }
 
-/// Landlock alone, for a worker that runs without `sandbox`: keep it from reading `hide`
-/// (the egress proxy's key files) and other processes' `/proc` entries, and restrict
-/// nothing else. Returns whether the kernel enforced it.
-#[cfg(target_os = "linux")]
-pub fn hide_only(hide: Vec<PathBuf>, reallow: Vec<PathBuf>) -> bool {
+/// Landlock alone, for a process that runs the application's code without the worker
+/// sandbox: a worker with `sandbox` off, a queue worker, the scheduler, a `[[sidecar]]`
+/// command. It keeps the process from reading the egress proxy's key files (and other
+/// processes' `/proc` entries) and, with `sandbox_connect`, from connecting anywhere
+/// else; nothing else is restricted. A process that can't have what `required` asks for
+/// exits rather than run.
+pub fn restrict_outside(config: &crate::server::Config) {
+    let keys = crate::egress::hidden(config.egress.as_deref());
+    if keys.is_empty() && config.sandbox_connect.is_empty() {
+        return;
+    }
     let cfg = SandboxConfig {
         write_paths: Vec::new(),
-        hide,
-        reallow,
+        hide: keys,
+        reallow: worker_reallow(config),
+        connect: config.sandbox_connect.clone(),
         required: false,
     };
-    match landlock_restrict(&cfg) {
-        Ok(Enforced::Fully | Enforced::Partially) => true,
-        Ok(Enforced::Not) => false,
+    let (hidden, connect) = landlock_outside(&cfg);
+    if !cfg.connect.is_empty() && connect {
+        if let Some(m) = crate::metrics::Metrics::get() {
+            m.sandbox_connect
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if !cfg.hide.is_empty() && !hidden && config.egress.as_ref().is_some_and(|e| e.required) {
+        tracing::error!(
+            "[egress] required = true, and the key files could not be hidden from this \
+             process — refusing to run"
+        );
+        std::process::exit(78);
+    }
+    if !cfg.connect.is_empty() && !connect {
+        if config.sandbox_required {
+            tracing::error!("{CONNECT_NEEDS}, and sandbox_required is set — refusing to run");
+            std::process::exit(78);
+        }
+        tracing::warn!("landlock: {CONNECT_NEEDS}; not applied to this process");
+    }
+}
+
+/// Whether the key files are hidden, and whether connections are restricted.
+#[cfg(target_os = "linux")]
+fn landlock_outside(cfg: &SandboxConfig) -> (bool, bool) {
+    match landlock_restrict(cfg) {
+        Ok(Enforced::Fully | Enforced::Partially) => (true, kernel_abi() >= 4),
+        Ok(Enforced::Not) => (false, false),
         Err(e) => {
-            tracing::warn!(error = %e, "landlock: could not hide the egress key files");
-            false
+            tracing::warn!(error = %e, "landlock: not applied to this process");
+            (false, false)
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn hide_only(_hide: Vec<PathBuf>, _reallow: Vec<PathBuf>) -> bool {
-    false
+fn landlock_outside(_cfg: &SandboxConfig) -> (bool, bool) {
+    (false, false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -243,11 +310,12 @@ enum Enforced {
 #[cfg(target_os = "linux")]
 fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
     use landlock::{
-        Access, AccessFs, CompatLevel, Compatible, PathFd, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, RulesetStatus, ABI,
+        Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathFd, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI,
     };
 
     let abi = ABI::V6;
+    let net = !cfg.connect.is_empty();
     let write = !cfg.write_paths.is_empty();
     let read = !cfg.hide.is_empty();
     let mut handled = landlock::BitFlags::<AccessFs>::empty();
@@ -260,10 +328,14 @@ fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
     // Explicit, not defaulted: the caller reads `RulesetStatus` to tell "enforced"
     // from "the kernel has no Landlock and the call succeeded anyway", and that only
     // means something if best-effort is what was asked for.
-    let mut ruleset = Ruleset::default()
-        .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(handled)?
-        .create()?;
+    let mut ruleset = Ruleset::default().set_compatibility(CompatLevel::BestEffort);
+    if !handled.is_empty() {
+        ruleset = ruleset.handle_access(handled)?;
+    }
+    if net {
+        ruleset = ruleset.handle_access(AccessNet::ConnectTcp)?;
+    }
+    let mut ruleset = ruleset.create()?;
 
     let readable = AccessFs::from_read(abi) & handled;
     if read {
@@ -292,6 +364,10 @@ fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
     // Full access (incl. write) only under the allowlisted paths.
     for p in &cfg.write_paths {
         ruleset = add_path(ruleset, p, AccessFs::from_all(abi) & handled, abi)?;
+    }
+
+    for port in &cfg.connect {
+        ruleset = ruleset.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
     }
 
     let status = ruleset.restrict_self()?;
@@ -871,6 +947,41 @@ mod tests {
 
     use super::*;
 
+    /// Restricted connections asked for and not enforced (a kernel before Landlock ABI 4)
+    /// are a shortfall: `required` refuses to serve, and says why.
+    #[test]
+    fn a_required_sandbox_with_connect_needs_the_network_rules() {
+        let cfg = SandboxConfig {
+            write_paths: vec![PathBuf::from("/var/www/app/storage")],
+            connect: vec![5432],
+            required: true,
+            ..Default::default()
+        };
+        let whole = Report {
+            seccomp: true,
+            landlock_abi: Some(6),
+            landlock_partial: false,
+            kernel_abi: 6,
+            connect: true,
+        };
+        assert_eq!(shortfall(&cfg, &whole), None);
+        let old = Report {
+            landlock_partial: true,
+            kernel_abi: 3,
+            connect: false,
+            ..whole.clone()
+        };
+        let missing = shortfall(&cfg, &old).expect("no network rules must be a shortfall");
+        assert!(missing.contains("sandbox_connect"), "got {missing}");
+        assert!(missing.contains("6.7"), "got {missing}");
+        // Without `connect`, the same kernel is no shortfall.
+        let fs_only = SandboxConfig {
+            connect: Vec::new(),
+            ..cfg
+        };
+        assert_eq!(shortfall(&fs_only, &old), None);
+    }
+
     /// The policy, which is the part worth testing — and testable everywhere, unlike
     /// the syscalls it judges.
     #[test]
@@ -889,6 +1000,7 @@ mod tests {
                     landlock_abi: Some(6),
                     landlock_partial: false,
                     kernel_abi: 6,
+                    connect: false,
                 }
             ),
             None,
@@ -904,6 +1016,7 @@ mod tests {
                     landlock_abi: Some(6),
                     landlock_partial: true,
                     kernel_abi: 5,
+                    connect: false,
                 }
             ),
             None
@@ -916,6 +1029,7 @@ mod tests {
             landlock_abi: Some(6),
             landlock_partial: true,
             kernel_abi: 2,
+            connect: false,
         };
         assert_eq!(shortfall(&full, &old), None);
         assert!(truncate_unguarded(&full, &old));
@@ -935,6 +1049,7 @@ mod tests {
                 landlock_abi: None,
                 landlock_partial: false,
                 kernel_abi: 5,
+                connect: false,
             },
         )
         .expect("landlock missing must be a shortfall");
@@ -947,6 +1062,7 @@ mod tests {
                 landlock_abi: Some(1),
                 landlock_partial: false,
                 kernel_abi: 5,
+                connect: false,
             },
         )
         .expect("seccomp missing must be a shortfall");
@@ -966,6 +1082,7 @@ mod tests {
                 landlock_abi: None,
                 landlock_partial: false,
                 kernel_abi: 5,
+                connect: false,
             },
         )
         .expect("a required sandbox with no write paths is not a sandbox");

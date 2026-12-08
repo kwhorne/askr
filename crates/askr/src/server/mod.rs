@@ -158,6 +158,13 @@ pub struct Config {
     pub sandbox_write: Vec<PathBuf>,
     /// Paths the workers may not read (`sandbox_hide`; see `sandbox::readable_except`).
     pub sandbox_hide: Vec<PathBuf>,
+    /// The only TCP ports the workers and the processes beside them may connect to:
+    /// `sandbox_connect` and the ports Askr adds (see `config::worker_connect`). Empty:
+    /// connections are not restricted.
+    pub sandbox_connect: Vec<u16>,
+    /// `app_ports`: where the applications Askr runs listen, when it is not anywhere
+    /// the kernel picks (see `managed::free_port`).
+    pub app_ports: Option<(u16, u16)>,
     /// `output_guard*`: withhold responses that carry a secret (see `crate::guard`).
     pub output_guard: crate::guard::Settings,
     /// Traffic shadowing: mirror sampled safe requests to this upstream URL for
