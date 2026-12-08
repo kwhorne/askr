@@ -39,6 +39,7 @@ the other flags are ignored). See [Configuration](CONFIGURATION.md).
 | `--ini <LINES>` | — | Extra `php.ini` lines (e.g. opcache). Overrides `$ASKR_PHP_INI`. |
 | `--max-body-size <SIZE>` | `16M` | Reject larger bodies with `413` (`K`/`M`/`G`). |
 | `--force-https` | off | Redirect plain HTTP to HTTPS (308). Host redirects (www→apex) go in `[[redirect]]` in `askr.toml`. |
+| `--http-redirect <ADDR>` | — | Answer plain HTTP on this address (e.g. `0.0.0.0:80`) and redirect it to HTTPS (308). A TLS listener never sees an `http://` request, so `--force-https` alone can't redirect it. Requires `--force-https`; automatic on `--acme-http` with `--acme`. |
 | `--tls-handshake-timeout <SECS>` | `10` | Max time a client may take to finish the TLS handshake (slowloris guard). |
 | `--header-read-timeout <SECS>` | `15` | Max time a client may take to send request headers (slowloris guard). |
 
@@ -104,6 +105,7 @@ the other flags are ignored). See [Configuration](CONFIGURATION.md).
 | `--record-errors <DIR>` | off | Persist 5xx requests for `askr replay`. Sensitive. |
 | `--sandbox` | off | Linux hardening: seccomp no-exec. See [SANDBOX](SANDBOX.md). |
 | `--sandbox-write <DIR>` | — | Landlock: writes allowed only here (repeatable). |
+| `--sandbox-required` | off | Refuse to serve if the sandbox doesn't fully apply, instead of warning and serving unhardened. Needs `--sandbox-write`: Askr runs PHP in-process, so seccomp alone doesn't stop a webshell being written. |
 | `--sandbox-hide <DIR>` | — | Landlock: the workers can't read under this path, nor other processes' `/proc` (repeatable). Implies `--sandbox`, so seccomp no-exec is on too. |
 | `--output-guard` | off | Withhold responses that carry an application secret or the canary. See [Output guard](OUTPUT-GUARD.md). |
 
@@ -290,6 +292,9 @@ safe:
 askr serve --config askr.toml --traffic-log /tmp/traffic.jsonl   # run for an hour
 askr cache-report /tmp/traffic.jsonl
 ```
+
+`--ttl 60,300,3600` sets the TTLs to try, in seconds (that is the default), and `--top 15`
+how many URL patterns to list.
 
 ```
   pattern                        ttl    hit PHP saved  safety

@@ -111,6 +111,8 @@ rate        = 120        # requests a minute
 
 These checks come before the key. A request they turn away never reaches the API.
 
+An instance has up to 32 routes.
+
 ## In a Laravel application
 
 Keep the API's address in configuration, and point it at the proxy in `.env`:

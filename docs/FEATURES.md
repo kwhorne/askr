@@ -1,7 +1,7 @@
 # Askr power features
 
-Seven capabilities that fall out of Askr's architecture — the shared-memory
-substrate, the CoW template, and owning the whole request lifecycle in-process.
+What falls out of Askr's architecture: the shared-memory substrate, the CoW template, and
+owning the whole request lifecycle in-process.
 
 ---
 

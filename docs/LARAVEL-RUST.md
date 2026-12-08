@@ -67,11 +67,11 @@ queue   = 1
 | `ready_timeout` | `30` | Seconds a new build gets to answer `/up`. |
 | `drain` | `25` | Seconds an old process gets to finish after SIGTERM, before SIGKILL. The application's own `SERVER_SHUTDOWN_TIMEOUT` is 20. |
 | `health_interval` | `10` | Seconds between `/up` checks of the server that is serving. `0` turns them off. |
-| `health_timeout` | `5` | Seconds a check waits for an answer. |
-| `health_failures` | `3` | Checks in a row without an answer before the server is replaced. |
+| `health_timeout` | `5` | Seconds a check waits for an answer. At least 1. |
+| `health_failures` | `3` | Checks in a row without an answer before the server is replaced. From 1 to 100. With `health_interval = 0`, setting this or `health_timeout` is an error: they would do nothing. |
 | `sandbox_write` | `[]` | Linux: every process of the application may write only under these paths, relative to `dir`. Usually `["storage", "/tmp"]`. See [Sandbox](SANDBOX.md#applications-askr-runs). |
 | `sandbox_hide` | `[]` | Linux: paths it may not read, e.g. `["/home", "/root"]`, and other processes' `/proc` entries. Its build and `.env` stay readable. |
-| `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. |
+| `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. With `[egress]`, the proxy's port is added to a non-empty list, and the key files' directories are hidden from every application. |
 | `sandbox_required` | `false` | Don't start it unless the kernel enforces all of the sandbox. |
 | `log_prefix` | `false` | `true` starts each line it writes with the process that wrote it: `shop.test web[4242] \| …`. See **Output** below. |
 
