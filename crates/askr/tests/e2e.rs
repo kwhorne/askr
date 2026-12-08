@@ -5988,6 +5988,68 @@ listen = "127.0.0.1:{ADMIN}"
     );
 }
 
+/// `[worker] cow` runs the CoW template from a config file, and the template, as the
+/// master would, removes the presence members of a worker that was killed.
+#[test]
+fn a_cow_template_sweeps_the_members_of_a_dead_worker() {
+    let worker = "<?php\naskr_cow_ready();\nwhile (askr_handle_request(function (array $r): int { echo 'cow'; return 200; })) {}\n";
+    let s = Server::start(
+        "cow-presence",
+        &[("index.php", "<?php echo 'ok';"), ("worker.php", worker)],
+        &TWO_APPS.replace(
+            "[[pusher.app]]\nid = \"shop\"",
+            "[worker]\nscript = \"{ROOT}/worker.php\"\ncow = true\n\n[[pusher.app]]\nid = \"shop\"",
+        ),
+    );
+    assert_eq!(get(s.port, "/").body, "cow", "{}", s.log_contents());
+    let (mut ada, ada_id) = Ws::pusher(s.port, "shop-key");
+    presence_subscribe(
+        &mut ada,
+        &ada_id,
+        "shop-secret",
+        "presence-room",
+        r#"{"user_id":1}"#,
+    );
+    let (mut bo, bo_id) = Ws::pusher(s.port, "shop-key");
+    let r = presence_subscribe(
+        &mut bo,
+        &bo_id,
+        "shop-secret",
+        "presence-room",
+        r#"{"user_id":2}"#,
+    );
+    assert_eq!(pusher_data(&r).1["presence"]["count"], 2, "{r}");
+
+    // Every worker, killed outright: nobody says goodbye.
+    let out = Command::new("pgrep")
+        .args(["-P", &s.pid().to_string()])
+        .output()
+        .unwrap();
+    let workers: Vec<i32> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    assert!(!workers.is_empty());
+    for w in &workers {
+        unsafe { libc::kill(*w, libc::SIGKILL) };
+    }
+    // The template forks new workers at once; the sweep runs every 2 s.
+    std::thread::sleep(Duration::from_secs(4));
+    let (mut cy, cy_id) = Ws::pusher(s.port, "shop-key");
+    let r = presence_subscribe(
+        &mut cy,
+        &cy_id,
+        "shop-secret",
+        "presence-room",
+        r#"{"user_id":3}"#,
+    );
+    assert_eq!(
+        pusher_data(&r).1["presence"]["ids"],
+        serde_json::json!(["3"]),
+        "{r}"
+    );
+}
+
 /// A reload drains every worker. A WebSocket on one is told so — `1001 going away` —
 /// so pusher-js reconnects at once, instead of finding its connection cut when the
 /// worker exits.

@@ -640,6 +640,10 @@ pub struct WorkerSection {
     /// Findings reach `/api/status` as `state_bleed`. Unset = off.
     #[serde(default)]
     pub paranoid_sample: Option<u64>,
+    /// Experimental: boot the application once and fork the workers from it
+    /// (copy-on-write). Needs `script`. `--cow` on the command line. See docs/COW.md.
+    #[serde(default)]
+    pub cow: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1131,6 +1135,8 @@ pub struct Resolved {
     pub paranoid: bool,
     /// `[worker] paranoid_sample`, checked: at least 1, and not with `paranoid`.
     pub paranoid_sample: Option<u64>,
+    /// `[worker] cow`: the CoW template.
+    pub cow: bool,
     pub admin_listen: Option<SocketAddr>,
     /// Auto-TLS from `[acme]`. See [`AcmeSection`] for why these belong in the file.
     pub acme: bool,
@@ -1791,6 +1797,7 @@ impl FileConfig {
             app_base: self.worker.app_base,
             paranoid: self.worker.paranoid,
             paranoid_sample: self.worker.paranoid_sample,
+            cow: self.worker.cow,
             admin_listen,
             acme: acme.enabled,
             acme_domains: acme.domains,
@@ -2722,6 +2729,16 @@ slots = 64
         let r = resolve("minimal", MINIMAL).expect("minimal config should resolve");
         assert_eq!(r.workers, 4);
         assert!(r.cache_persist.is_none());
+    }
+
+    /// `[worker] cow` is the file's `--cow`, and off unless asked for.
+    #[test]
+    fn cow_is_a_worker_key() {
+        assert!(!resolve("cow-off", MINIMAL).unwrap().cow);
+        // Any file that exists will do for the script.
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let on = format!("{MINIMAL}\n[worker]\nscript = \"{script}\"\ncow = true\n");
+        assert!(resolve("cow-on", &on).unwrap().cow);
     }
 
     /// An absent `[reload]` section must still get the documented defaults.

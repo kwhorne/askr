@@ -27,7 +27,15 @@ ASKR_APP_BASE=/var/www/app askr serve \
   --workers 8 --cow
 ```
 
-`--cow` requires `--worker-script`. The worker script must call
+Or in a config file:
+
+```toml
+[worker]
+script = "/var/www/app/examples/laravel-worker.php"
+cow    = true
+```
+
+`--cow` requires `--worker-script` (`[worker] script`). The worker script must call
 `askr_cow_ready()` after booting the app and before its serving loop —
 `examples/laravel-worker.php` already does (it's a no-op outside CoW mode):
 
