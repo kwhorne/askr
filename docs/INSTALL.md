@@ -365,7 +365,7 @@ zero-downtime reloads, worker recycling and hardening.
 Only if you're contributing or need a PHP build we don't ship.
 
 ```bash
-# Requirements: Rust 1.80+, a C toolchain.
+# Requirements: Rust 1.88+, a C toolchain.
 # Ubuntu also needs: build-essential pkg-config libssl-dev libxml2-dev libonig-dev libsqlite3-dev
 
 git clone https://github.com/kwhorne/askr && cd askr

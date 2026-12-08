@@ -500,7 +500,7 @@ pub async fn run(
                     }
                 }
                 ticks += 1;
-                if ticks % 300 == 0 {
+                if ticks.is_multiple_of(300) {
                     rt2.sse.ping(); // ~15s keep-alive
                     rt2.pusher.prune();
                 }
