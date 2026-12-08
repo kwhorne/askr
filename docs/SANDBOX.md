@@ -165,11 +165,14 @@ askr sandbox-report /tmp/learn.json
 
 While it learns, each worker, queue worker, scheduler and `[[sidecar]]` process hands
 some of its system calls to the master: opening a file, creating, renaming or removing
-one, and `connect`. The master reads the path or address from the process's memory,
-notes it, and lets the call go on unchanged. Nothing is refused, so nothing breaks. The
-Landlock rules (`sandbox_write`, `sandbox_hide`, `sandbox_connect`) are off meanwhile,
-since what they refuse could not be seen; seccomp no-exec and the egress proxy's hidden
-key files stay as they are. The file is written every five seconds and when Askr stops.
+one, and `connect`. So does every process of an application Askr runs (`[server.app]`,
+`[site.app]`: its server, `queue:work`, `schedule:work`, the `release` commands, and what
+they start), from its first instruction. The master reads the path or address from the
+process's memory, notes it, and lets the call go on unchanged. Nothing is refused, so
+nothing breaks. The Landlock rules (`sandbox_write`, `sandbox_hide`, `sandbox_connect`,
+the workers' and the applications') are off meanwhile, since what they refuse could not
+be seen; seccomp no-exec and the egress proxy's hidden key files stay as they are. The
+file is written every five seconds and when Askr stops.
 
 `askr sandbox-report` turns it into the configuration to start from:
 
@@ -183,6 +186,14 @@ key files stay as they are. The file is written every five seconds and when Askr
 It also lists every port with a few of the addresses connected to, the directories
 written in, and how much was read under each top-level directory, so you can check the
 suggestions.
+
+Each application Askr runs gets a section of its own, `[server.app]` or the `[site.app]`
+of the site it belongs to, from what its processes did and nothing the workers did. A
+write inside the application is suggested relative to it (`sandbox_write = ["storage"]`),
+whether it went through `current` or into the build it resolved to, so the suggestion
+holds for the next deploy too; `.` means it wrote in the application's own directory. Its
+`sandbox_connect` is every TCP port it connected to: Askr adds nothing to it but the
+egress proxy's.
 
 What to know:
 
@@ -198,11 +209,10 @@ What to know:
   0.18 ms → 1.15 ms).
 - **Linux 5.5 or later**, and the master must be able to read its workers' memory:
   `kernel.yama.ptrace_scope` 0 or 1 (most distributions). At 2 or 3 Askr refuses to
-  start learning. Not with `sandbox_required`, which asks for the rules learning turns
-  off, nor with `--cow`.
-- **Applications Askr runs** (`[server.app]`, `[site.app]`) aren't watched yet: their
-  own `sandbox_*` keys are set by hand. The connections the workers make to them use
-  `app_ports`, which is set while learning too, so the suggestion holds.
+  start learning. Not with `sandbox_required`, or an application's, which asks for the
+  rules learning turns off, nor with `--cow`.
+- **The workers reach the applications on `app_ports`**, which is set while learning too,
+  so the workers' suggestion holds once the applications' ports are restricted.
 
 ## Fail closed: `--sandbox-required`
 
@@ -313,7 +323,12 @@ enforce. With it, the application is not started, and
 ```
 
 `level` is `full`, `partial` (an older Landlock: enforced, with fewer rights, or without
-the network part — `missing` says which), or `none`.
+the network part — `missing` says which), or `none`. While `sandbox_learn` watches, the
+application's own keys are off and `missing` says so.
+
+To find what to put in these keys, run a staging day with
+[`sandbox_learn`](#learn-what-the-application-needs): the report has a section for each
+application.
 
 ## Notes
 

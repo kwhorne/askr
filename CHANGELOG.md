@@ -3,6 +3,21 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Added
+
+- **`sandbox_learn` watches the applications Askr runs too** (`[server.app]`,
+  `[site.app]`). Every process of an application (its server, `queue:work`,
+  `schedule:work`, the `release` commands and what they start) is watched from its first
+  instruction. `askr sandbox-report` then suggests its `sandbox_write`, `sandbox_connect`
+  and `sandbox_hide` in a section of its own. A write inside the application is suggested
+  relative to it, as `sandbox_write` takes it, whether it went through `current` or into
+  the build, so the suggestion holds after the next deploy. While learning, its own
+  `sandbox_*` rules are off and `/api/status` says so; the egress key files stay hidden
+  from it. Refused beside an application's `sandbox_required`. A file 1.12.0 wrote still
+  reads. See [docs/SANDBOX.md](docs/SANDBOX.md#learn-what-the-application-needs).
+
 ## 1.12.0 — 2026-12-08
 
 What an outside review of 1.11.0 found, fixed, and a sandbox that reaches the network and

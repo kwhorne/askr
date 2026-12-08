@@ -417,10 +417,23 @@ impl Manager {
                 if app.schedule {
                     workers.push(Worker::new(Role::Schedule));
                 }
-                let sandbox = app
-                    .sandbox
-                    .as_ref()
-                    .map(|sb| crate::sandbox::child_enforcement(sb, kernel_abi));
+                let enforced = |sb| crate::sandbox::child_enforcement(sb, kernel_abi);
+                let sandbox = if crate::learn::learning() {
+                    // What is enforced (the egress key files, hidden, if any), and why
+                    // the application's own keys are not.
+                    let level = app.sandbox.as_ref().map_or("none", |sb| enforced(sb).level);
+                    Some(crate::sandbox::ChildEnforcement {
+                        level,
+                        kernel_abi,
+                        missing: Some(
+                            "its own sandbox_write, sandbox_connect and sandbox_hide: off \
+                             while sandbox_learn watches"
+                                .into(),
+                        ),
+                    })
+                } else {
+                    app.sandbox.as_ref().map(enforced)
+                };
                 Running {
                     sandbox,
                     app,
@@ -1180,7 +1193,11 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
         use std::os::fd::AsRawFd;
         let fd = ruleset.as_ref().map_or(-1, |f| f.as_raw_fd());
         let own_proc = app.sandbox.as_ref().is_some_and(|s| !s.hide.is_empty());
-        // SAFETY: prctl and the two calls in `enter_child` are async-signal-safe. If the
+        // `sandbox_learn`: watched from its first instruction. Its own rules are off then
+        // (see `config`); only the egress key files stay hidden.
+        let watch = crate::learn::exec_watch(&app.name, dir);
+        // SAFETY: prctl, the calls in `enter_child` and `Exec::enter` are async-signal-safe
+        // system calls on what was built before the fork. If the
         // master dies without its shutdown path (SIGKILL, OOM), the application is told to
         // stop instead of holding its port forever.
         let master = unsafe { libc::getpid() };
@@ -1198,6 +1215,9 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
                 }
                 if fd >= 0 {
                     crate::sandbox::enter_child(fd, own_proc)?;
+                }
+                if let Some(w) = &watch {
+                    w.enter()?;
                 }
                 Ok(())
             });

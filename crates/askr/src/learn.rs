@@ -30,16 +30,58 @@ pub struct Learned {
     pub updated: u64,
     /// Requests served meanwhile, so a report can say how much it rests on.
     pub requests: u64,
+    /// What the workers and sidecars did.
+    #[serde(flatten)]
+    pub workers: Observed,
+    /// What the report needs to know about the server that learned it.
+    pub context: Context,
+    /// What each application Askr runs did (`[server.app]`, `[site.app]`), by name.
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppLearned>,
+}
+
+/// What a group of processes did.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Observed {
     /// System calls seen.
     pub events: u64,
     /// Directories something was created, written, renamed or removed in, with how often.
+    /// For an application, relative to its directory when inside it.
     pub writes: BTreeMap<String, u64>,
     /// Files opened for reading, counted by their top-level directory (`/home`).
     pub reads: BTreeMap<String, u64>,
     /// Connections, by port.
+    #[serde(with = "port_keys")]
     pub connects: BTreeMap<u16, Port>,
-    /// What the report needs to know about the server that learned it.
-    pub context: Context,
+}
+
+/// Ports as the JSON object's keys, which are strings: spelled out, because a flattened
+/// map (see [`Learned::workers`]) can't read a number from a string key by itself.
+mod port_keys {
+    use super::Port;
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(m: &BTreeMap<u16, Port>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(m.iter().map(|(port, p)| (port.to_string(), p)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u16, Port>, D::Error> {
+        BTreeMap::<String, Port>::deserialize(d)?
+            .into_iter()
+            .map(|(k, p)| Ok((k.parse().map_err(D::Error::custom)?, p)))
+            .collect()
+    }
+}
+
+/// One application Askr runs.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AppLearned {
+    #[serde(flatten)]
+    pub seen: Observed,
+    /// Its directory as configured, as it resolved, and each build that ran: what a
+    /// write inside is taken relative to, as `sandbox_write` takes a relative path.
+    pub dirs: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -53,7 +95,7 @@ pub struct Port {
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Context {
-    /// The applications' directories: the parent of each docroot, each `[*.app] dir`.
+    /// The PHP applications' directories: the parent of each docroot.
     pub apps: Vec<String>,
     /// The ports Askr adds to `sandbox_connect` itself.
     pub askr_ports: Vec<u16>,
@@ -81,16 +123,92 @@ impl Learned {
         }
     }
 
+    /// The configuration this run suggests for the workers.
+    pub fn suggest(&self) -> Suggestion {
+        let apps: Vec<PathBuf> = self.context.apps.iter().map(PathBuf::from).collect();
+        // Each directory written in, widened to what a deploy keeps writing to: the
+        // first directory inside an application (`storage`), or `/tmp`.
+        let write = self.workers.writes.keys().map(|dir| {
+            let dir = PathBuf::from(dir);
+            apps.iter()
+                .filter(|a| dir.starts_with(a) && dir != **a)
+                .max_by_key(|a| a.components().count())
+                .and_then(|a| {
+                    let first = dir.strip_prefix(a).ok()?.components().next()?;
+                    Some(a.join(first))
+                })
+                .unwrap_or_else(|| widened(dir))
+        });
+        let connect = self
+            .workers
+            .ports()
+            .filter(|port| !self.context.askr_ports.contains(port))
+            .collect();
+        Suggestion {
+            write: outermost(write),
+            connect,
+            hide: self.hide(&self.workers, &apps),
+        }
+    }
+
+    /// The top-level directories nothing read or wrote in and no application lives in.
+    fn hide(&self, seen: &Observed, apps: &[PathBuf]) -> Vec<String> {
+        self.context
+            .top_level
+            .iter()
+            .filter(|t| {
+                let name = t.trim_start_matches('/');
+                !ESSENTIAL.contains(&name)
+                    && !seen.reads.contains_key(*t)
+                    && !apps.iter().any(|a| a.starts_with(t))
+                    && !seen.writes.keys().any(|w| Path::new(w).starts_with(t))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// What `[server.app]` or a `[site.app]` should say, from what that application did.
+    pub fn suggest_app(&self, app: &AppLearned) -> Suggestion {
+        // Inside its directory, the first directory there (`storage`), relative as
+        // `sandbox_write` takes it: the same in every build. Outside, as for the workers.
+        let write = app.seen.writes.keys().map(|dir| {
+            let p = PathBuf::from(dir);
+            if p.is_absolute() {
+                widened(p)
+            } else {
+                p.components()
+                    .next()
+                    .map_or(p.clone(), |c| PathBuf::from(c.as_os_str()))
+            }
+        });
+        let mut write = outermost(write);
+        // `.` is all of it: what is inside goes without saying.
+        if write.iter().any(|w| w == ".") {
+            write.retain(|w| w == "." || w.starts_with('/'));
+        }
+        let dirs: Vec<PathBuf> = app.dirs.iter().map(PathBuf::from).collect();
+        Suggestion {
+            write,
+            connect: app.seen.ports().collect(),
+            hide: self.hide(&app.seen, &dirs),
+        }
+    }
+
+    /// All system calls seen.
+    pub fn events(&self) -> u64 {
+        self.workers.events + self.apps.values().map(|a| a.seen.events).sum::<u64>()
+    }
+}
+
+impl Observed {
     /// Something was written at `path` (absolute): the directory it is in is noted.
     pub fn write(&mut self, path: &Path) {
-        if under(path, "/dev") || under(path, "/proc") || under(path, "/sys") {
-            return;
+        if let Some(dir) = written(path) {
+            *self
+                .writes
+                .entry(dir.to_string_lossy().into_owned())
+                .or_default() += 1;
         }
-        let dir = path.parent().unwrap_or(Path::new("/"));
-        *self
-            .writes
-            .entry(dir.to_string_lossy().into_owned())
-            .or_default() += 1;
     }
 
     /// A file was opened for reading at `path` (absolute).
@@ -113,63 +231,68 @@ impl Learned {
         }
     }
 
-    /// The configuration this run suggests.
-    pub fn suggest(&self) -> Suggestion {
-        let apps: Vec<PathBuf> = self.context.apps.iter().map(PathBuf::from).collect();
-        // Each directory written in, widened to what a deploy keeps writing to: the
-        // first directory inside an application (`storage`), or `/tmp`.
-        let mut write: BTreeSet<PathBuf> = BTreeSet::new();
-        for dir in self.writes.keys() {
-            let dir = PathBuf::from(dir);
-            let wide = apps
-                .iter()
-                .filter(|a| dir.starts_with(a) && dir != **a)
-                .max_by_key(|a| a.components().count())
-                .and_then(|a| {
-                    let first = dir.strip_prefix(a).ok()?.components().next()?;
-                    Some(a.join(first))
-                })
-                .or_else(|| {
-                    ["/tmp", "/var/tmp"]
-                        .iter()
-                        .find(|t| dir.starts_with(t))
-                        .map(PathBuf::from)
-                })
-                .unwrap_or(dir);
-            write.insert(wide);
-        }
-        let write: Vec<String> = write
+    /// The ports `sandbox_connect` would have to list: all but UDP, which it doesn't
+    /// restrict.
+    fn ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.connects
             .iter()
-            .filter(|d| !write.iter().any(|o| o != *d && d.starts_with(o)))
-            .map(|d| d.to_string_lossy().into_owned())
-            .collect();
-
-        let connect: Vec<u16> = self
-            .connects
-            .iter()
-            .filter(|(port, p)| p.kind != "udp" && !self.context.askr_ports.contains(port))
+            .filter(|(_, p)| p.kind != "udp")
             .map(|(port, _)| *port)
-            .collect();
-
-        let hide: Vec<String> = self
-            .context
-            .top_level
-            .iter()
-            .filter(|t| {
-                let name = t.trim_start_matches('/');
-                !ESSENTIAL.contains(&name)
-                    && !self.reads.contains_key(*t)
-                    && !apps.iter().any(|a| a.starts_with(t))
-                    && !self.writes.keys().any(|w| Path::new(w).starts_with(t))
-            })
-            .cloned()
-            .collect();
-        Suggestion {
-            write,
-            connect,
-            hide,
-        }
     }
+}
+
+impl AppLearned {
+    /// Something was written at `path` (absolute): its directory, relative to the
+    /// application's when inside it.
+    pub fn write(&mut self, path: &Path) {
+        let Some(dir) = written(path) else {
+            return;
+        };
+        // In the directory itself: `.`, all of it.
+        let inside = self
+            .dirs
+            .iter()
+            .filter_map(|d| dir.strip_prefix(d).ok())
+            .min_by_key(|rel| rel.components().count())
+            .map(|rel| match rel.as_os_str().is_empty() {
+                true => PathBuf::from("."),
+                false => rel.to_path_buf(),
+            });
+        let key = inside.unwrap_or_else(|| dir.to_path_buf());
+        *self
+            .seen
+            .writes
+            .entry(key.to_string_lossy().into_owned())
+            .or_default() += 1;
+    }
+}
+
+/// The directory a write at `path` needs, or `None` for the kernel's own trees.
+fn written(path: &Path) -> Option<&Path> {
+    if ["/dev", "/proc", "/sys"]
+        .iter()
+        .any(|d| path.starts_with(d))
+    {
+        return None;
+    }
+    Some(path.parent().unwrap_or(Path::new("/")))
+}
+
+/// `/tmp/a/b` → `/tmp`: a temporary file's name is new each time.
+fn widened(dir: PathBuf) -> PathBuf {
+    ["/tmp", "/var/tmp"]
+        .iter()
+        .find(|t| dir.starts_with(t))
+        .map_or(dir, PathBuf::from)
+}
+
+/// Each directory once, and none inside another.
+fn outermost(dirs: impl Iterator<Item = PathBuf>) -> Vec<String> {
+    let all: BTreeSet<PathBuf> = dirs.collect();
+    all.iter()
+        .filter(|d| !all.iter().any(|o| o != *d && d.starts_with(o)))
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -177,10 +300,6 @@ pub struct Suggestion {
     pub write: Vec<String>,
     pub connect: Vec<u16>,
     pub hide: Vec<String>,
-}
-
-fn under(path: &Path, dir: &str) -> bool {
-    path.starts_with(dir)
 }
 
 /// `path` as seen from `base` (the process's working directory, or the directory a file
@@ -242,16 +361,18 @@ pub fn report(file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The report: the suggested configuration, then what it rests on.
+/// The report: the suggested configuration, then what it rests on — for the workers,
+/// then for each application Askr runs.
 pub fn render(l: &Learned) -> String {
     use std::fmt::Write;
-    let s = l.suggest();
     let mut o = String::new();
     let minutes = l.updated.saturating_sub(l.started) / 60;
     let _ = writeln!(
         o,
         "# Learned from {} requests over {} min ({} system calls seen).",
-        l.requests, minutes, l.events
+        l.requests,
+        minutes,
+        l.events()
     );
     let _ = writeln!(
         o,
@@ -259,36 +380,46 @@ pub fn render(l: &Learned) -> String {
          # reset e-mail, an export, a webhook) is not in it, and would fail under it. Run the\n\
          # test suite and a staging day through it, and read the lists below.\n"
     );
+    let _ = writeln!(o, "[server]");
+    section(&mut o, &l.suggest(), &l.workers, &l.context.askr_ports);
+    for (name, app) in &l.apps {
+        let _ = writeln!(o);
+        if name == "server" {
+            let _ = writeln!(o, "[server.app]");
+        } else {
+            let _ = writeln!(o, "# In the [[site]] whose first host is {name:?}:");
+            let _ = writeln!(o, "[site.app]");
+        }
+        section(&mut o, &l.suggest_app(app), &app.seen, &[]);
+    }
+    o
+}
+
+/// One section's keys, then the connections, writes and reads they come from.
+fn section(o: &mut String, s: &Suggestion, seen: &Observed, askr_ports: &[u16]) {
+    use std::fmt::Write;
     let quote = |v: &[String]| {
         v.iter()
             .map(|p| format!("{p:?}"))
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let _ = writeln!(o, "[server]");
     let _ = writeln!(o, "sandbox_write   = [{}]", quote(&s.write));
-    let _ = writeln!(
-        o,
-        "sandbox_connect = [{}]",
-        s.connect
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let ports = s.connect.iter().map(u16::to_string).collect::<Vec<_>>();
+    let _ = writeln!(o, "sandbox_connect = [{}]", ports.join(", "));
     let _ = writeln!(o, "sandbox_hide    = [{}]", quote(&s.hide));
 
     let _ = writeln!(
         o,
         "\n# Connections, by port. sandbox_connect goes by port, not address."
     );
-    if l.connects.is_empty() {
+    if seen.connects.is_empty() {
         let _ = writeln!(o, "#   none");
     }
-    for (port, p) in &l.connects {
+    for (port, p) in &seen.connects {
         let note = if p.kind == "udp" {
             "  (UDP: sandbox_connect doesn't restrict it)"
-        } else if l.context.askr_ports.contains(port) {
+        } else if askr_ports.contains(port) {
             "  (Askr adds this itself)"
         } else {
             ""
@@ -301,30 +432,45 @@ pub fn render(l: &Learned) -> String {
         );
     }
     let _ = writeln!(o, "\n# Directories written in.");
-    if l.writes.is_empty() {
+    if seen.writes.is_empty() {
         let _ = writeln!(o, "#   none");
     }
-    for (dir, n) in &l.writes {
+    for (dir, n) in &seen.writes {
         let _ = writeln!(o, "#   {n:>8}×  {dir}");
     }
     let _ = writeln!(o, "\n# Files read, by top-level directory.");
-    for (dir, n) in &l.reads {
+    for (dir, n) in &seen.reads {
         let _ = writeln!(o, "#   {n:>8}×  {dir}");
     }
-    o
 }
 
 // --- the watching (Linux) ------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-pub use watch::{flush, observe_here, prepare, start};
+pub use watch::{exec_watch, flush, learning, observe_here, prepare, start};
 
 #[cfg(not(target_os = "linux"))]
 pub fn prepare() -> std::io::Result<()> {
     Err(std::io::Error::other("sandbox learning needs Linux"))
 }
 #[cfg(not(target_os = "linux"))]
-pub fn start(_file: PathBuf, _context: Context) {}
+pub fn start(_file: PathBuf, _context: Context, _apps: BTreeMap<String, AppLearned>) {}
+#[cfg(not(target_os = "linux"))]
+pub fn learning() -> bool {
+    false
+}
+#[cfg(not(target_os = "linux"))]
+pub struct Exec;
+#[cfg(not(target_os = "linux"))]
+impl Exec {
+    pub fn enter(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn exec_watch(_app: &str, _dir: &Path) -> Option<Exec> {
+    None
+}
 #[cfg(not(target_os = "linux"))]
 pub fn observe_here() {}
 #[cfg(not(target_os = "linux"))]
@@ -332,8 +478,10 @@ pub fn flush() {}
 
 #[cfg(target_os = "linux")]
 mod watch {
-    use super::{resolve, sockaddr, writes, Context, Learned};
+    use super::{resolve, sockaddr, writes, AppLearned, Context, Learned};
+    use std::collections::BTreeMap;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI32, Ordering};
@@ -345,6 +493,11 @@ mod watch {
     static MASTER: AtomicI32 = AtomicI32::new(-1);
     static CHILD: AtomicI32 = AtomicI32::new(-1);
     static STATE: OnceLock<(PathBuf, Arc<Mutex<Learned>>)> = OnceLock::new();
+
+    /// Whether this server learns: [`prepare`] made the channel.
+    pub fn learning() -> bool {
+        CHILD.load(Ordering::SeqCst) >= 0
+    }
 
     /// In the master, before anything forks: the channel.
     pub fn prepare() -> std::io::Result<()> {
@@ -378,19 +531,21 @@ mod watch {
 
     /// In the master, after [`prepare`] and before anything forks: take the listeners the
     /// processes send, and keep `file` up to date.
-    pub fn start(file: PathBuf, context: Context) {
-        let learned = Arc::new(Mutex::new(Learned::new(context, now())));
+    pub fn start(file: PathBuf, context: Context, apps: BTreeMap<String, AppLearned>) {
+        let mut l = Learned::new(context, now());
+        l.apps = apps;
+        let learned = Arc::new(Mutex::new(l));
         let _ = STATE.set((file, learned.clone()));
         let master = MASTER.load(Ordering::SeqCst);
         let _ = std::thread::Builder::new()
             .name("askr-learn".into())
             .spawn(move || loop {
                 match receive(master) {
-                    Ok((pid, fd)) => {
+                    Ok((pid, fd, app)) => {
                         let learned = learned.clone();
                         let _ = std::thread::Builder::new()
                             .name(format!("askr-learn-{pid}"))
-                            .spawn(move || serve(fd, learned));
+                            .spawn(move || serve(fd, learned, app));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => {
@@ -526,28 +681,104 @@ mod watch {
         }
         // SAFETY: the descriptor the call just returned, ours alone.
         let listener = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-        if let Err(e) = send(child, listener.as_raw_fd()) {
+        if let Err(e) = send(child, listener.as_raw_fd(), b"") {
             tracing::error!(error = %e, "sandbox learning: could not hand this process over");
         }
         // Dropped here: the master holds it now. A process that held its own listener
         // would wait for ever on a master that is gone.
     }
 
-    fn send(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
-        let pid = std::process::id().to_ne_bytes();
-        let mut iov = libc::iovec {
-            iov_base: pid.as_ptr() as *mut libc::c_void,
-            iov_len: pid.len(),
-        };
-        // SAFETY: a control buffer sized by CMSG_SPACE for one descriptor.
+    /// Watching for a program Askr starts — an application's processes. Built in the
+    /// parent, entered by the child between fork and exec, where nothing may allocate:
+    /// the filter and the label are made here.
+    pub struct Exec {
+        prog: Vec<libc::sock_filter>,
+        /// `name NUL build-directory`: whose calls these are, and what a path inside the
+        /// application is relative to.
+        label: Vec<u8>,
+    }
+
+    /// The watching for one of application `app`'s processes in `dir`; `None` when this
+    /// server doesn't learn.
+    pub fn exec_watch(app: &str, dir: &Path) -> Option<Exec> {
+        if !learning() {
+            return None;
+        }
+        let mut label = app.as_bytes().to_vec();
+        label.push(0);
+        label.extend_from_slice(dir.as_os_str().as_bytes());
+        Some(Exec {
+            prog: program(),
+            label,
+        })
+    }
+
+    impl Exec {
+        /// In the child, after its sandbox and before exec: system calls and nothing else.
+        /// The filter outlives the exec, and covers every process the program starts.
+        pub fn enter(&self) -> std::io::Result<()> {
+            self.enter_on(CHILD.load(Ordering::SeqCst))
+        }
+
+        fn enter_on(&self, sock: RawFd) -> std::io::Result<()> {
+            let fprog = libc::sock_fprog {
+                len: self.prog.len() as u16,
+                filter: self.prog.as_ptr() as *mut libc::sock_filter,
+            };
+            // SAFETY: plain system calls on values this process owns; the program and the
+            // label were built before the fork and are only read.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let fd = libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                    &fprog as *const libc::sock_fprog,
+                );
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let sent = send(sock, fd as RawFd, &self.label);
+                // The master holds it now; the program must not.
+                libc::close(fd as RawFd);
+                sent
+            }
+        }
+    }
+
+    /// Room for one descriptor's control message, aligned as `cmsghdr` needs.
+    #[repr(C, align(8))]
+    struct Control([u8; 64]);
+
+    /// The longest label: a name and a path.
+    const LABEL_MAX: usize = 8192;
+
+    /// Send the listener `fd`, with this process's pid and `label`, to the master. No
+    /// allocation: it runs between fork and exec too.
+    fn send(sock: RawFd, fd: RawFd, label: &[u8]) -> std::io::Result<()> {
+        // SAFETY: getpid can't fail; the control buffer holds CMSG_SPACE for one
+        // descriptor, which is far less than its size.
         unsafe {
+            let pid = (libc::getpid() as u32).to_ne_bytes();
+            let mut iov = [
+                libc::iovec {
+                    iov_base: pid.as_ptr() as *mut libc::c_void,
+                    iov_len: pid.len(),
+                },
+                libc::iovec {
+                    iov_base: label.as_ptr() as *mut libc::c_void,
+                    iov_len: label.len().min(LABEL_MAX),
+                },
+            ];
             let space = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize;
-            let mut control = vec![0u8; space];
+            let mut control = Control([0; 64]);
             let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = space as _;
+            msg.msg_iov = iov.as_mut_ptr();
+            msg.msg_iovlen = 2;
+            msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_controllen = space.min(control.0.len()) as _;
             let c = libc::CMSG_FIRSTHDR(&msg);
             (*c).cmsg_level = libc::SOL_SOCKET;
             (*c).cmsg_type = libc::SCM_RIGHTS;
@@ -560,22 +791,25 @@ mod watch {
         Ok(())
     }
 
-    fn receive(sock: RawFd) -> std::io::Result<(u32, OwnedFd)> {
-        let mut pid = [0u8; 4];
+    /// An application's process: its name and the build directory it runs in.
+    type App = Option<(String, String)>;
+
+    fn receive(sock: RawFd) -> std::io::Result<(u32, OwnedFd, App)> {
+        let mut buf = vec![0u8; 4 + LABEL_MAX];
         let mut iov = libc::iovec {
-            iov_base: pid.as_mut_ptr() as *mut libc::c_void,
-            iov_len: pid.len(),
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
         };
         // SAFETY: as in `send`, receiving.
-        unsafe {
-            let space = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize;
-            let mut control = vec![0u8; space];
+        let (n, fd) = unsafe {
+            let mut control = Control([0; 64]);
             let mut msg: libc::msghdr = std::mem::zeroed();
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
-            msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = space as _;
-            if libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) < 0 {
+            msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_controllen = control.0.len() as _;
+            let n = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
+            if n < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let c = libc::CMSG_FIRSTHDR(&msg);
@@ -583,12 +817,34 @@ mod watch {
                 return Err(std::io::Error::other("a message without a descriptor"));
             }
             let fd = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const RawFd);
-            Ok((u32::from_ne_bytes(pid), OwnedFd::from_raw_fd(fd)))
+            (n as usize, OwnedFd::from_raw_fd(fd))
+        };
+        if n < 4 {
+            return Err(std::io::Error::other("a message without a pid"));
         }
+        let pid = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let label = &buf[4..n];
+        let app = (!label.is_empty()).then(|| {
+            let (name, dir) =
+                label.split_at(label.iter().position(|&b| b == 0).unwrap_or(label.len()));
+            (
+                String::from_utf8_lossy(name).into_owned(),
+                String::from_utf8_lossy(dir.get(1..).unwrap_or_default()).into_owned(),
+            )
+        });
+        Ok((pid, fd, app))
     }
 
     /// Answer one process's notifications until it, and every process it started, is gone.
-    fn serve(listener: OwnedFd, learned: Arc<Mutex<Learned>>) {
+    fn serve(listener: OwnedFd, learned: Arc<Mutex<Learned>>, app: App) {
+        if let Some((name, dir)) = &app {
+            let mut l = learned.lock().unwrap_or_else(|p| p.into_inner());
+            l.apps
+                .entry(name.clone())
+                .or_default()
+                .dirs
+                .insert(dir.clone());
+        }
         let fd = listener.as_raw_fd();
         loop {
             let mut pfd = libc::pollfd {
@@ -631,18 +887,39 @@ mod watch {
             unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &resp) };
             if valid {
                 let mut l = learned.lock().unwrap_or_else(|p| p.into_inner());
-                l.events += 1;
-                match seen {
-                    Seen::Write(p) => l.write(&p),
-                    Seen::Writes(a, b) => {
-                        l.write(&a);
-                        l.write(&b);
-                    }
-                    Seen::Read(p) => l.read(&p),
-                    Seen::Connect(port, kind, addr) => l.connect(port, kind, addr),
-                    Seen::Nothing => {}
-                }
+                note(&mut l, app.as_ref().map(|(name, _)| name.as_str()), seen);
             }
+        }
+    }
+
+    /// One call, noted for the workers or for application `app`.
+    fn note(l: &mut Learned, app: Option<&str>, seen: Seen) {
+        let Some(name) = app else {
+            let o = &mut l.workers;
+            o.events += 1;
+            match seen {
+                Seen::Write(p) => o.write(&p),
+                Seen::Writes(a, b) => {
+                    o.write(&a);
+                    o.write(&b);
+                }
+                Seen::Read(p) => o.read(&p),
+                Seen::Connect(port, kind, addr) => o.connect(port, kind, addr),
+                Seen::Nothing => {}
+            }
+            return;
+        };
+        let a = l.apps.entry(name.to_string()).or_default();
+        a.seen.events += 1;
+        match seen {
+            Seen::Write(p) => a.write(&p),
+            Seen::Writes(x, y) => {
+                a.write(&x);
+                a.write(&y);
+            }
+            Seen::Read(p) => a.seen.read(&p),
+            Seen::Connect(port, kind, addr) => a.seen.connect(port, kind, addr),
+            Seen::Nothing => {}
         }
     }
 
@@ -811,8 +1088,9 @@ mod watch {
         }
 
         /// The filter hands a watched call to the listener and lets the rest through, and
-        /// what the master sees is what the process asked for. In a forked child, so the
-        /// test process keeps its own syscalls.
+        /// what the master sees is what the process asked for — here for an application's
+        /// process, entered as between fork and exec, so a write inside it is noted
+        /// relative to it. In a forked child, so the test process keeps its own syscalls.
         #[test]
         fn a_watched_call_reaches_the_master_and_goes_on() {
             let mut fds = [0; 2];
@@ -823,37 +1101,36 @@ mod watch {
                 0
             );
             let dir = std::env::temp_dir().join(format!("askr-learn-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let file = std::ffi::CString::new(dir.join("w").to_str().unwrap()).unwrap();
-            let prog = super::program();
+            std::fs::create_dir_all(dir.join("storage")).unwrap();
+            let file = std::ffi::CString::new(dir.join("storage/w").to_str().unwrap()).unwrap();
+            let mut label = b"shop".to_vec();
+            label.push(0);
+            label.extend_from_slice(dir.to_str().unwrap().as_bytes());
+            let exec = super::Exec {
+                prog: super::program(),
+                label,
+            };
             // SAFETY: the child makes raw syscalls only and leaves with _exit.
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
             if pid == 0 {
                 unsafe {
-                    let fprog = libc::sock_fprog {
-                        len: prog.len() as u16,
-                        filter: prog.as_ptr() as *mut libc::sock_filter,
-                    };
-                    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-                    let fd = libc::syscall(
-                        libc::SYS_seccomp,
-                        libc::SECCOMP_SET_MODE_FILTER,
-                        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                        &fprog as *const libc::sock_fprog,
-                    );
-                    if fd < 0 || super::send(fds[1], fd as i32).is_err() {
+                    if exec.enter_on(fds[1]).is_err() {
                         libc::_exit(10);
                     }
-                    libc::close(fd as i32);
                     let w = libc::open(file.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o600);
                     libc::_exit(if w >= 0 { 0 } else { 11 });
                 }
             }
-            let (_, listener) = super::receive(fds[0]).unwrap();
+            let (got, listener, app) = super::receive(fds[0]).unwrap();
+            assert_eq!(got, pid as u32);
+            assert_eq!(
+                app,
+                Some(("shop".to_string(), dir.to_str().unwrap().to_string()))
+            );
             let learned = std::sync::Arc::new(std::sync::Mutex::new(super::Learned::default()));
             let l = learned.clone();
-            let t = std::thread::spawn(move || super::serve(listener, l));
+            let t = std::thread::spawn(move || super::serve(listener, l, app));
             let mut status = 0;
             unsafe { libc::waitpid(pid, &mut status, 0) };
             t.join().unwrap();
@@ -862,13 +1139,11 @@ mod watch {
                 0,
                 "10: not installed, 11: open failed"
             );
-            assert!(dir.join("w").exists(), "the call went on");
+            assert!(dir.join("storage/w").exists(), "the call went on");
             let l = learned.lock().unwrap();
-            assert!(
-                l.writes.contains_key(dir.to_str().unwrap()),
-                "{:?}",
-                l.writes
-            );
+            let shop = &l.apps["shop"];
+            assert!(shop.seen.writes.contains_key("storage"), "{shop:?}");
+            assert!(l.workers.writes.is_empty(), "{:?}", l.workers);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -910,7 +1185,7 @@ mod tests {
             "/dev/null",
             "/var/lib/thing/f",
         ] {
-            l.write(Path::new(p));
+            l.workers.write(Path::new(p));
         }
         for p in [
             "/etc/hosts",
@@ -918,12 +1193,12 @@ mod tests {
             "/opt/tool/lib.so",
             "/srv/blog/.env",
         ] {
-            l.read(Path::new(p));
+            l.workers.read(Path::new(p));
         }
-        l.connect(5432, "tcp", "10.0.0.5".into());
-        l.connect(53, "udp", "10.0.0.2".into());
-        l.connect(9180, "tcp", "127.0.0.1".into());
-        l.connect(6379, "unknown", "127.0.0.1".into());
+        l.workers.connect(5432, "tcp", "10.0.0.5".into());
+        l.workers.connect(53, "udp", "10.0.0.2".into());
+        l.workers.connect(9180, "tcp", "127.0.0.1".into());
+        l.workers.connect(6379, "unknown", "127.0.0.1".into());
         let s = l.suggest();
         assert_eq!(
             s.write,
@@ -964,11 +1239,82 @@ mod tests {
         v6.extend(std::net::Ipv6Addr::LOCALHOST.octets());
         assert_eq!(sockaddr(&v6), Some((6379, "::1".parse().unwrap())));
         assert_eq!(sockaddr(&[1, 0, b'/', b'x']), None);
-        let mut l = Learned::default();
+        let mut l = Observed::default();
         for i in 0..10 {
             l.connect(443, "tcp", format!("10.0.0.{i}"));
         }
         assert_eq!(l.connects[&443].addrs.len(), ADDRS);
         assert_eq!(l.connects[&443].count, 10);
+    }
+
+    /// An application's writes inside it are relative — through `current` or in the
+    /// build it resolved to, the same `storage` — so the suggestion holds for every
+    /// build. Its ports are all it connected to: Askr adds none for it.
+    #[test]
+    fn an_application_s_suggestions_hold_for_every_build() {
+        let mut l = learned();
+        let mut app = AppLearned {
+            dirs: [
+                "/srv/api/current",
+                "/srv/api/releases/3",
+                "/srv/api/releases/4",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ..AppLearned::default()
+        };
+        for p in [
+            "/srv/api/current/storage/logs/laravel.log",
+            "/srv/api/releases/4/storage/framework/cache/x",
+            "/srv/api/releases/3/bootstrap/cache/routes.php",
+            "/srv/api/releases/4/.env.tmp",
+            "/tmp/upload-1/part",
+            "/proc/self/attr/current",
+        ] {
+            app.write(Path::new(p));
+        }
+        app.seen.read(Path::new("/etc/ssl/certs/ca.pem"));
+        app.seen.connect(5432, "tcp", "10.0.0.5".into());
+        app.seen.connect(9180, "tcp", "127.0.0.1".into());
+        app.seen.connect(53, "udp", "10.0.0.2".into());
+        let s = l.suggest_app(&app);
+        assert_eq!(s.write, ["/tmp", "."], "{:?}", app.seen.writes);
+        assert!(app.seen.writes.contains_key("storage/logs"));
+        assert!(app.seen.writes.contains_key("storage/framework/cache"));
+        assert_eq!(s.connect, [5432, 9180]);
+        assert_eq!(s.hide, ["/home", "/root", "/opt"]);
+
+        // Without the write in the directory itself, only what is inside it.
+        app.seen.writes.remove(".");
+        assert_eq!(l.suggest_app(&app).write, ["/tmp", "bootstrap", "storage"]);
+
+        l.apps.insert("server".into(), app.clone());
+        l.apps.insert("shop.example".into(), app);
+        let text = render(&l);
+        assert!(
+            text.contains(
+                "\n[server.app]\nsandbox_write   = [\"/tmp\", \"bootstrap\", \"storage\"]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("first host is \"shop.example\":\n[site.app]"),
+            "{text}"
+        );
+        let back: Learned = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+    }
+
+    /// A file 1.12.0 wrote, before applications were watched, still reads.
+    #[test]
+    fn a_file_from_before_applications_reads() {
+        let old = r#"{"version":1,"started":1,"updated":61,"requests":3,"events":2,
+            "writes":{"/srv/a/storage":1},"reads":{"/etc":1},"connects":{},
+            "context":{"apps":["/srv/a"],"askr_ports":[],"top_level":["/etc","/home"]}}"#;
+        let l: Learned = serde_json::from_str(old).unwrap();
+        assert_eq!(l.workers.events, 2);
+        assert!(l.apps.is_empty());
+        assert_eq!(l.suggest().write, ["/srv/a/storage"]);
     }
 }

@@ -107,7 +107,7 @@ the other flags are ignored). See [Configuration](CONFIGURATION.md).
 | `--sandbox` | off | Linux hardening: seccomp no-exec. See [SANDBOX](SANDBOX.md). |
 | `--sandbox-write <DIR>` | — | Landlock: writes allowed only here (repeatable). |
 | `--sandbox-required` | off | Refuse to serve if the sandbox doesn't fully apply, instead of warning and serving unhardened. Needs `--sandbox-write`: Askr runs PHP in-process, so seccomp alone doesn't stop a webshell being written. |
-| `--sandbox-learn <FILE>` | — | Watch what the workers and sidecars do — files written, ports connected to, what is read — and keep it in `FILE` for [`askr sandbox-report`](#askr-sandbox-report). Linux; staging only. The Landlock rules are off meanwhile. |
+| `--sandbox-learn <FILE>` | — | Watch what the workers, sidecars and applications Askr runs do — files written, ports connected to, what is read — and keep it in `FILE` for [`askr sandbox-report`](#askr-sandbox-report). Linux; staging only. The Landlock rules are off meanwhile. |
 | `--sandbox-connect <PORT>` | — | Landlock: the workers may connect only to this TCP port (repeatable); Askr adds the ports it needs. By port, not address; UDP is not restricted. Linux 6.7+. Implies `--sandbox`. |
 | `--sandbox-hide <DIR>` | — | Landlock: the workers can't read under this path, nor other processes' `/proc` (repeatable). Implies `--sandbox`, so seccomp no-exec is on too. |
 | `--output-guard` | off | Withhold responses that carry an application secret or the canary. See [Output guard](OUTPUT-GUARD.md). |
@@ -365,7 +365,16 @@ sandbox_hide    = ["/home", "/mnt", "/opt", "/root", "/srv/other"]
 #      53 udp         1830×  10.0.0.2  (UDP: sandbox_connect doesn't restrict it)
 #    9180 tcp          211×  127.0.0.1  (Askr adds this itself)
 …
+
+[server.app]
+sandbox_write   = ["/tmp", "storage"]
+sandbox_connect = [443, 5432]
+sandbox_hide    = ["/home", "/mnt", "/opt", "/root"]
+…
 ```
+
+An application Askr runs (`[server.app]`, `[site.app]`) gets a section of its own, with
+the paths inside it relative to it, as its `sandbox_write` takes them.
 
 See [Sandbox](SANDBOX.md#learn-what-the-application-needs) for how it watches and what
 it can't see.

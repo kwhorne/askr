@@ -1488,6 +1488,20 @@ impl FileConfig {
             "server.sandbox_learn turns the Landlock rules off while it learns, and \
              sandbox_required asks for them: learn on staging without sandbox_required"
         );
+        if self.server.sandbox_learn.is_some() {
+            let apps = self.server.app.iter().map(|a| ("server.app", a)).chain(
+                self.site
+                    .iter()
+                    .filter_map(|s| s.app.as_ref().map(|a| ("site.app", a))),
+            );
+            for (place, app) in apps {
+                anyhow::ensure!(
+                    !app.sandbox_required,
+                    "server.sandbox_learn turns the Landlock rules off for the applications \
+                     too, and {place}.sandbox_required asks for them: learn without it"
+                );
+            }
+        }
 
         if let Some(script) = &self.worker.script {
             anyhow::ensure!(
@@ -1664,6 +1678,17 @@ impl FileConfig {
                         sb.connect.push(port);
                     }
                 }
+            }
+        }
+        if self.server.sandbox_learn.is_some() {
+            // Learning: the applications' own rules are off, since what they refuse could
+            // not be seen. The key files stay hidden, as they do from the workers.
+            let keys = egress.as_ref().map(|e| e.secret_dirs()).unwrap_or_default();
+            for a in &mut apps {
+                a.sandbox = (!keys.is_empty()).then(|| crate::sandbox::ChildSandbox {
+                    hide: keys.clone(),
+                    ..Default::default()
+                });
             }
         }
         // Where the applications Askr runs listen: a range the workers may reach when
@@ -2529,6 +2554,69 @@ mod tests {
         assert!(e.contains("app_ports") && e.contains("at least 4"), "{e}");
         let e = format!("{:#}", resolved("sandbox_connect = [0]").err().unwrap());
         assert!(e.contains("not a port"), "{e}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&keys);
+    }
+
+    /// `sandbox_learn` turns an application's own sandbox off, keeping the egress key
+    /// files hidden from it, and is refused beside an application's `sandbox_required`.
+    #[test]
+    fn learning_keeps_only_the_key_files_from_an_application() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = app_dir("learn");
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        let bin = dir.join("server");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let keys = std::env::temp_dir().join(format!("askr-cfg-learn-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("k"), "sk-test").unwrap();
+        let body = |app: &str, egress: bool| {
+            let egress = if egress {
+                format!(
+                    "[egress]\nlisten = \"127.0.0.1:9181\"\n\n\
+                     [[egress.route]]\nname = \"api\"\ntarget = \"https://api.example.com\"\n\
+                     secret_file = \"{}/k\"\n",
+                    keys.display()
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "[server]\nlisten = \"127.0.0.1:18080\"\nroot = \"{root}/public\"\n\
+                 sandbox_learn = \"/tmp/learn.json\"\n\
+                 [server.app]\ncommand = \"server\"\ndir = \"{root}\"\n{app}\n{egress}",
+                root = dir.display(),
+            )
+        };
+        let resolved = |app: &str, egress: bool| {
+            FileConfig::parse(&body(app, egress)).and_then(|c| c.resolve(4))
+        };
+        let own =
+            "sandbox_write = [\"storage\"]\nsandbox_connect = [5432]\nsandbox_hide = [\"/home\"]";
+
+        let r = resolved(own, true).unwrap();
+        let sb = r.config.apps[0]
+            .sandbox
+            .clone()
+            .expect("the key files stay hidden");
+        assert!(sb.write.is_empty() && sb.connect.is_empty(), "{sb:?}");
+        // The key files' directory alone, as given and as it resolves.
+        let name = keys.file_name().unwrap();
+        assert!(
+            !sb.hide.is_empty() && sb.hide.iter().all(|h| h.file_name() == Some(name)),
+            "{sb:?}"
+        );
+        assert_eq!(resolved(own, false).unwrap().config.apps[0].sandbox, None);
+
+        let e = format!(
+            "{:#}",
+            resolved(&format!("{own}\nsandbox_required = true"), false)
+                .err()
+                .unwrap()
+        );
+        assert!(e.contains("server.app.sandbox_required"), "{e}");
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&keys);
