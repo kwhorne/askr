@@ -64,6 +64,14 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   logged; `/api/status` counts each route under `egress`. See
   [docs/EGRESS.md](docs/EGRESS.md).
 
+### Fixed
+
+- **A stop during startup left workers running.** The master took over SIGTERM and
+  SIGINT only after it had forked its workers, so a stop in that moment (`systemctl
+  stop` right after a start) ended the master at once and left the workers it had
+  forked so far running, with nothing to stop them. The handlers now come first, and a
+  worker forked while a stop begins is told too.
+
 ### Security
 
 - **A key file missing when a worker started was readable once it was back** (Linux,

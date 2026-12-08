@@ -1,4 +1,5 @@
-//! SIGTERM for a worker, through a pipe the worker made itself.
+//! SIGTERM for a worker, and SIGHUP for the egress proxy, through a pipe the process
+//! made itself.
 //!
 //! tokio delivers Unix signals through one self-pipe per *process*, created the first
 //! time anything builds a runtime with a signal driver, and kept for the life of the
@@ -17,25 +18,31 @@
 //!
 //! So the worker does not use tokio's signal handling for SIGTERM. It makes its own pipe
 //! after the fork, installs a handler that writes to it, and waits on it like any other
-//! file. Nothing else has that pipe, so nothing else can take the wake-up.
+//! file. Nothing else has that pipe, so nothing else can take the wake-up. The egress
+//! proxy, forked from the master as well, takes SIGHUP the same way.
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// Write end of this process's SIGTERM pipe, for the handler. -1 until [`install`].
-static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+/// Write ends of this process's signal pipes, for the handler: SIGTERM's, then
+/// SIGHUP's. -1 until installed.
+static WRITE_FD: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
 
-extern "C" fn on_term(_sig: libc::c_int) {
+fn slot(sig: libc::c_int) -> usize {
+    usize::from(sig == libc::SIGHUP)
+}
+
+extern "C" fn on_signal(sig: libc::c_int) {
     // Async-signal-safe: an atomic load and write(2). A full pipe drops the byte, which
-    // is fine — one byte in the pipe already means "terminate".
-    let fd = WRITE_FD.load(Ordering::Relaxed);
+    // is fine — one byte in the pipe already means "it came".
+    let fd = WRITE_FD[slot(sig)].load(Ordering::Relaxed);
     if fd >= 0 {
         let b = b"t";
         unsafe { libc::write(fd, b.as_ptr() as *const libc::c_void, 1) };
     }
 }
 
-/// A stream of SIGTERMs for this process. Call once, in the worker, after the fork and
+/// A stream of one signal for this process. Call once per signal, after the fork and
 /// inside its tokio runtime.
 pub struct Term {
     rx: tokio::net::unix::pipe::Receiver,
@@ -44,6 +51,17 @@ pub struct Term {
 impl Term {
     /// Make the pipe and take over SIGTERM.
     pub fn install() -> std::io::Result<Term> {
+        Term::take(libc::SIGTERM)
+    }
+
+    /// The same for SIGHUP, which the egress proxy reads its key files again on: the
+    /// proxy is forked from the master too, and a restarted one after the master has
+    /// built its runtimes.
+    pub fn hangup() -> std::io::Result<Term> {
+        Term::take(libc::SIGHUP)
+    }
+
+    fn take(sig: libc::c_int) -> std::io::Result<Term> {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: a fresh pipe; both ends are owned below.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -61,14 +79,14 @@ impl Term {
         // SAFETY: owned from here on.
         let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         // The write end is deliberately leaked to the handler for the life of the process.
-        WRITE_FD.store(fds[1], Ordering::SeqCst);
+        WRITE_FD[slot(sig)].store(fds[1], Ordering::SeqCst);
         // SAFETY: installing a handler that only does async-signal-safe work.
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_term as *const () as libc::sighandler_t;
+            sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
             sa.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut sa.sa_mask);
-            if libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut()) != 0 {
+            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -77,7 +95,8 @@ impl Term {
         })
     }
 
-    /// Resolve when a SIGTERM has arrived (immediately, if one already has).
+    /// Resolve when the signal has arrived (immediately, if it already has). Signals
+    /// that came since the last call count as one.
     pub async fn recv(&mut self) {
         let mut buf = [0u8; 64];
         loop {

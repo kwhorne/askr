@@ -49,7 +49,7 @@ Each `[[egress.route]]` is one API:
 | --- | --- | --- |
 | `listen` | `127.0.0.1:9180` | Where the proxy listens: loopback `host:port`, or `unix:/path` for a socket only Askr's user can connect to. Anything off loopback is refused. |
 | `required` | `false` | Refuse to start unless the key files can be hidden from PHP. |
-| `ca_file` | — | PEM certificates to trust for `https` targets, besides the system's. |
+| `ca_file` | — | PEM certificates to trust for `https` targets, besides the system's. Read with the system's roots when Askr starts; a file that can't be read stops the start. |
 
 Common APIs:
 
@@ -190,7 +190,8 @@ The key has to be somewhere PHP can't reach.
 - **A process of its own.** The proxy runs as a separate process, which the master
   starts before the workers. It contains no PHP, and it reads the key files itself
   after it starts. The master never reads them, so no worker inherits a key, not even
-  one that is restarted later.
+  one that is restarted later. If the proxy dies, the master starts it again after 1, 2, 4…
+  up to 30 seconds.
 - **Not dumpable** (Linux). Other processes running as the same user can't read its
   memory through `/proc/<pid>/mem`, and it leaves no core dump.
 - **Hidden files** (Linux 5.13+, Landlock). Every worker, queue worker, the scheduler,
