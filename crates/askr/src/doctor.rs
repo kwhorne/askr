@@ -214,15 +214,25 @@ fn resolve(
 
 /// Read `KEY=value` pairs from an app's `.env`, with the quoting Laravel allows.
 ///
-/// Deliberately not a full dotenv implementation: this reads it to *report*, and a value
-/// it misparses produces a wrong warning rather than wrong behaviour.
+/// Not a full dotenv implementation (`${VAR}` is not expanded), but the value it reads
+/// is the one Laravel reads, for the output guard looks for it in responses: a quoted
+/// value ends at its closing quote, whatever comment follows, and may run over lines
+/// (a PEM key); `#` after a space ends an unquoted one; `\"`, `\\`, `\n` and the like are
+/// unescaped inside double quotes.
 pub(crate) fn read_env(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_env(&text),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
+fn parse_env(text: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return out;
-    };
-    for line in text.lines() {
-        let line = line.trim();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = after;
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -230,16 +240,61 @@ pub(crate) fn read_env(path: &std::path::Path) -> std::collections::HashMap<Stri
             continue;
         };
         let k = k.trim();
-        let k = k.strip_prefix("export ").unwrap_or(k);
-        let v = v.trim();
-        let v = v
-            .strip_prefix('"')
-            .and_then(|r| r.strip_suffix('"'))
-            .or_else(|| v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
-            .unwrap_or(v);
-        out.insert(k.trim().to_string(), v.to_string());
+        let k = k.strip_prefix("export ").unwrap_or(k).trim();
+        let v = v.trim_start();
+        let value = match v.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                // From the opening quote to the closing one, over lines if need be; then
+                // on from the line the closing quote is on. `v` is a part of `text`.
+                let start = v.as_ptr() as usize - text.as_ptr() as usize + 1;
+                let (value, used) = quoted(&text[start..], q);
+                rest = text[start + used..].split_once('\n').map_or("", |(_, r)| r);
+                value
+            }
+            _ => {
+                let v = v.trim_end_matches('\r');
+                let cut = v
+                    .char_indices()
+                    .find(|&(i, c)| c == '#' && i > 0 && v[..i].ends_with([' ', '\t']))
+                    .map_or(v.len(), |(i, _)| i);
+                v[..cut].trim().to_string()
+            }
+        };
+        if !k.is_empty() {
+            out.insert(k.to_string(), value);
+        }
     }
     out
+}
+
+/// A quoted value, from just after its opening quote `q`: the value, and how many bytes
+/// it used up to and with the closing quote (all of `s` when there is none).
+fn quoted(s: &str, q: char) -> (String, usize) {
+    let mut value = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == q {
+            return (value, i + 1);
+        }
+        if c == '\\' && q == '"' {
+            match chars.next() {
+                Some((_, 'n')) => value.push('\n'),
+                Some((_, 'r')) => value.push('\r'),
+                Some((_, 't')) => value.push('\t'),
+                Some((_, 'f')) => value.push('\u{c}'),
+                Some((_, 'v')) => value.push('\u{b}'),
+                Some((_, e @ ('"' | '\\' | '$'))) => value.push(e),
+                Some((_, e)) => {
+                    value.push('\\');
+                    value.push(e);
+                }
+                None => value.push('\\'),
+            }
+            continue;
+        }
+        value.push(c);
+    }
+    (value, s.len())
 }
 
 /// Queue names the app actually dispatches to, from `onQueue('x')` and `$queue = 'x'`.
@@ -598,6 +653,49 @@ fn note(label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Laravel reads from `.env` is what the output guard looks for, so the value
+    /// has to be the one Laravel reads: a comment after a quoted value is not part of
+    /// it, a quoted value may run over lines, and double quotes unescape.
+    #[test]
+    fn dot_env_values_are_read_as_laravel_reads_them() {
+        let env = parse_env(concat!(
+            "# a comment\n",
+            "APP_KEY=base64:abc+/def= \n",
+            "DB_PASSWORD=\"pass word # not a comment\" # a comment\n",
+            "MAIL_PASSWORD='single $quoted' # a comment\n",
+            "REDIS_PASSWORD=plain # a comment\n",
+            "HASHED=abc#def\n",
+            "export AWS_SECRET_ACCESS_KEY=exported\n",
+            "ESCAPED=\"a \\\"quote\\\" and a \\\\ and\\na newline\"\n",
+            "JWT_PRIVATE_KEY=\"-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvQIBADANBg\n",
+            "-----END PRIVATE KEY-----\" # multi-line\n",
+            "AFTER=still read\r\n",
+            "EMPTY=\n",
+            "LAST=\"no newline\"",
+        ));
+        let get = |k: &str| env.get(k).map(String::as_str);
+        assert_eq!(get("APP_KEY"), Some("base64:abc+/def="));
+        assert_eq!(get("DB_PASSWORD"), Some("pass word # not a comment"));
+        assert_eq!(get("MAIL_PASSWORD"), Some("single $quoted"));
+        assert_eq!(get("REDIS_PASSWORD"), Some("plain"));
+        assert_eq!(get("HASHED"), Some("abc#def"));
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), Some("exported"));
+        assert_eq!(get("ESCAPED"), Some("a \"quote\" and a \\ and\na newline"));
+        assert_eq!(
+            get("JWT_PRIVATE_KEY"),
+            Some("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----")
+        );
+        assert_eq!(get("AFTER"), Some("still read"));
+        assert_eq!(get("EMPTY"), Some(""));
+        assert_eq!(get("LAST"), Some("no newline"));
+        // An unclosed quote: Laravel refuses the file; here it runs to the end of it.
+        assert_eq!(
+            parse_env("A=\"open\nB=x\n").get("A").map(String::as_str),
+            Some("open\nB=x\n")
+        );
+    }
 
     /// `.env` is the source that *loses*. Laravel's Dotenv skips a variable that already
     /// exists, so in any container deployment the real environment decides — and doctor

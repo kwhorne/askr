@@ -5,8 +5,9 @@
 //! secrets (`APP_KEY`, `DB_PASSWORD`, `*_SECRET`, …), read from its environment and its
 //! `.env`, and a canary — a value Askr plants in the environment that nothing has a
 //! reason to print. A buffered response that contains one becomes a 500 before a byte of
-//! it leaves; a streamed one is cut off at the chunk that holds it, because its status
-//! and headers are already on the wire.
+//! it leaves; a streamed one is cut off before it, because its status and headers are
+//! already on the wire — and an end of a chunk that could be the start of one waits for
+//! the next chunk to show whether it is.
 //!
 //! What it is for: the accident — a `dd()` left in, a debug page in production, a JSON
 //! endpoint that serialises `config()`, an error message that quotes a DSN. What it is
@@ -23,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 
 use aho_corasick::{AhoCorasick, MatchKind};
@@ -232,6 +233,9 @@ pub struct Guard {
     /// Bytes a stream must carry over from one chunk to the next so that a match split
     /// between them is still found.
     carry: usize,
+    /// Every needle, sorted: what a stream's end could be the start of.
+    sorted: Vec<Vec<u8>>,
+    longest: usize,
     /// Variables guarded, for the status document.
     pub secrets: usize,
 }
@@ -284,10 +288,15 @@ impl Guard {
             .match_kind(MatchKind::Standard)
             .build(&needles)
             .ok()?;
+        let mut sorted: Vec<Vec<u8>> = needles.into_iter().map(String::into_bytes).collect();
+        sorted.sort();
+        sorted.dedup();
         Some(Guard {
             ac,
             labels,
             carry: longest + PATTERN_TAIL,
+            sorted,
+            longest,
             secrets: names.len(),
         })
     }
@@ -298,8 +307,10 @@ impl Guard {
         self.scan_inner(hay).0
     }
 
-    fn scan_inner(&self, hay: &[u8]) -> (Option<Hit>, bool) {
-        let mut incomplete = false;
+    /// The first hit, else where the first pattern starts that needs bytes `hay` does not
+    /// have yet.
+    fn scan_inner(&self, hay: &[u8]) -> (Option<Hit>, Option<usize>) {
+        let mut incomplete: Option<usize> = None;
         for m in self.ac.find_overlapping_iter(hay) {
             let label = &self.labels[m.pattern().as_usize()];
             match label {
@@ -309,7 +320,7 @@ impl Guard {
                             what: name.clone(),
                             canary: false,
                         }),
-                        false,
+                        None,
                     )
                 }
                 Label::Canary => {
@@ -318,7 +329,7 @@ impl Guard {
                             what: "canary".into(),
                             canary: true,
                         }),
-                        false,
+                        None,
                     )
                 }
                 Label::Pattern(p) => match judge(p, hay, m.start(), m.end()) {
@@ -328,15 +339,30 @@ impl Guard {
                                 what: p.name.into(),
                                 canary: false,
                             }),
-                            false,
+                            None,
                         )
                     }
-                    Verdict::Incomplete => incomplete = true,
+                    Verdict::Incomplete => {
+                        incomplete = Some(incomplete.map_or(m.start(), |i| i.min(m.start())))
+                    }
                     Verdict::No => {}
                 },
             }
         }
         (None, incomplete)
+    }
+
+    /// Where the longest end of `hay` that could be the start of a needle begins
+    /// (`hay.len()` when none could).
+    fn open_from(&self, hay: &[u8]) -> usize {
+        let from = hay.len().saturating_sub(self.longest);
+        (from..hay.len())
+            .find(|&s| {
+                let end = &hay[s..];
+                let i = self.sorted.partition_point(|n| n.as_slice() < end);
+                self.sorted.get(i).is_some_and(|n| n.starts_with(end))
+            })
+            .unwrap_or(hay.len())
     }
 
     /// Scan a response's headers and body.
@@ -374,63 +400,139 @@ fn judge(p: &Pattern, hay: &[u8], start: usize, end: usize) -> Verdict {
 }
 
 /// The scan of a body that arrives in chunks: carries the end of each chunk into the
-/// next, so that a value split between two is still found.
+/// next, so that a value split between two is still found, and holds back an end that
+/// could be the start of one until the next chunk shows whether it is.
 #[derive(Default)]
 pub struct Stream {
+    /// The end of what came before, enough to complete a match that began in it.
     tail: Vec<u8>,
+    /// How many bytes at the end of `tail` are not sent yet.
+    held: usize,
 }
 
 impl Stream {
-    pub fn feed(&mut self, g: &Guard, chunk: &[u8]) -> Option<Hit> {
+    /// Scan the next chunk: what may be sent now (perhaps nothing), or what it held.
+    pub fn feed(&mut self, g: &Guard, chunk: &Bytes) -> Result<Bytes, Hit> {
         let mut window = std::mem::take(&mut self.tail);
+        let sent = window.len() - self.held;
         window.extend_from_slice(chunk);
-        let (hit, _) = g.scan_inner(&window);
-        if hit.is_some() {
-            return hit;
+        let (hit, incomplete) = g.scan_inner(&window);
+        if let Some(hit) = hit {
+            return Err(hit);
         }
+        // Not sent yet: an end that could be a needle's start, and a pattern that needs
+        // more bytes to be judged. Both start at or after what an earlier chunk held.
+        let open = g
+            .open_from(&window)
+            .min(incomplete.unwrap_or(usize::MAX))
+            .max(sent);
+        let out = if self.held == 0 {
+            chunk.slice(..open - sent)
+        } else {
+            Bytes::copy_from_slice(&window[sent..open])
+        };
+        self.held = window.len() - open;
         // Keep enough to complete anything that started near the end. A value found
         // again in the next window would already have been reported in this one.
-        let keep = window.len().min(g.carry);
+        let keep = window.len().min(g.carry.max(self.held));
         window.drain(..window.len() - keep);
         self.tail = window;
-        None
+        Ok(out)
+    }
+
+    /// The body ended: what was held is not a secret after all.
+    pub fn finish(&mut self) -> Bytes {
+        let rest = Bytes::copy_from_slice(&self.tail[self.tail.len() - self.held..]);
+        self.held = 0;
+        rest
+    }
+
+    fn holds(&self) -> bool {
+        self.held > 0
     }
 }
 
 // --- the worker's guard -----------------------------------------------------------------
 
-static GUARD: OnceLock<Option<Guard>> = OnceLock::new();
+/// Where the values to guard come from.
+#[derive(Clone, Debug, Default)]
+pub struct Sources {
+    /// Application directories whose `.env` is read.
+    pub dirs: Vec<PathBuf>,
+    /// `env` of each `[server.app]` / `[site.app]`: Askr gives it to the application's
+    /// processes, so the application can print it like any other.
+    pub env: Vec<(String, String)>,
+}
+
+/// This process's guard, and the count of application swaps it was built at.
+struct Current {
+    guard: Option<Arc<Guard>>,
+    swaps: u64,
+}
+
+static GUARD: RwLock<Current> = RwLock::new(Current {
+    guard: None,
+    swaps: 0,
+});
+static SOURCES: OnceLock<(Settings, Sources)> = OnceLock::new();
 
 /// The guard this process uses, if the output guard is on and has anything to guard.
-pub fn get() -> Option<&'static Guard> {
-    GUARD.get().and_then(Option::as_ref)
+///
+/// Rebuilt when an application Askr runs has started a new build since: it read its
+/// `.env` as it started, and the workers that check its responses did not roll with it.
+pub fn get() -> Option<Arc<Guard>> {
+    let (settings, _) = SOURCES.get()?;
+    if !settings.enabled {
+        return None;
+    }
+    let swaps = crate::managed::swaps();
+    {
+        let cur = GUARD.read().unwrap_or_else(|e| e.into_inner());
+        if cur.swaps == swaps {
+            return cur.guard.clone();
+        }
+    }
+    let mut cur = GUARD.write().unwrap_or_else(|e| e.into_inner());
+    if cur.swaps != swaps {
+        cur.guard = build();
+        cur.swaps = swaps;
+        tracing::debug!("output guard: rebuilt after an application started a new build");
+    }
+    cur.guard.clone()
 }
 
 /// Build this process's guard. Each worker does it when it starts, so a deploy that
-/// changes `.env` is guarded with the new values once the workers have rolled.
-pub fn init(settings: &Settings, dirs: &[PathBuf]) {
-    let _ = GUARD.get_or_init(|| {
-        if !settings.enabled {
-            return None;
-        }
-        let (secrets, _) = collect(settings, dirs);
-        let canary = std::env::var(&settings.canary).ok();
-        let g = Guard::new(&secrets, canary.as_deref(), settings.patterns);
-        if let Some(m) = crate::metrics::Metrics::get() {
-            m.guard_secrets.store(
-                g.as_ref().map_or(0, |g| g.secrets) as u64,
-                Ordering::Relaxed,
-            );
-        }
-        g
-    });
+/// changes `.env` is guarded with the new values once the workers have rolled; [`get`]
+/// builds it again when an application Askr runs starts a new build without them.
+pub fn init(settings: &Settings, sources: Sources) {
+    if SOURCES.set((settings.clone(), sources)).is_err() || !settings.enabled {
+        return;
+    }
+    let mut cur = GUARD.write().unwrap_or_else(|e| e.into_inner());
+    cur.swaps = crate::managed::swaps();
+    cur.guard = build();
+}
+
+fn build() -> Option<Arc<Guard>> {
+    let (settings, sources) = SOURCES.get()?;
+    let (secrets, _) = collect(settings, sources);
+    let canary = std::env::var(&settings.canary).ok();
+    let g = Guard::new(&secrets, canary.as_deref(), settings.patterns);
+    if let Some(m) = crate::metrics::Metrics::get() {
+        m.guard_secrets.store(
+            g.as_ref().map_or(0, |g| g.secrets) as u64,
+            Ordering::Relaxed,
+        );
+    }
+    g.map(Arc::new)
 }
 
 /// The variables to guard and their values, and the names of the ones too short to.
 ///
 /// Where Laravel would read them: the process environment first, then each
-/// application's `.env` for what the environment does not set.
-pub fn collect(settings: &Settings, dirs: &[PathBuf]) -> (Vec<(String, String)>, Vec<String>) {
+/// application's `.env` for what the environment does not set; and what Askr adds to
+/// the environment of the applications it runs.
+pub fn collect(settings: &Settings, sources: &Sources) -> (Vec<(String, String)>, Vec<String>) {
     let mut found: Vec<(String, String)> = Vec::new();
     let mut short: Vec<String> = Vec::new();
     let mut take = |name: &str, value: &str, found: &mut Vec<(String, String)>| {
@@ -453,7 +555,7 @@ pub fn collect(settings: &Settings, dirs: &[PathBuf]) -> (Vec<(String, String)>,
     for (k, v) in std::env::vars() {
         take(&k, &v, &mut found);
     }
-    for d in dirs {
+    for d in &sources.dirs {
         let file = crate::doctor::read_env(&d.join(".env"));
         for (k, v) in &file {
             if std::env::var_os(k).is_none() {
@@ -461,12 +563,15 @@ pub fn collect(settings: &Settings, dirs: &[PathBuf]) -> (Vec<(String, String)>,
             }
         }
     }
+    for (k, v) in &sources.env {
+        take(k, v, &mut found);
+    }
     (found, short)
 }
 
-/// The application directories whose `.env` is read: `ASKR_APP_BASE`, the parent of
-/// each docroot, and each application Askr runs.
-pub fn env_dirs(config: &crate::server::Config) -> Vec<PathBuf> {
+/// Where the values come from: the `.env` of `ASKR_APP_BASE`, of the parent of each
+/// docroot and of each application Askr runs, and those applications' `env`.
+pub fn sources(config: &crate::server::Config) -> Sources {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut add = |p: &Path| {
         if !p.as_os_str().is_empty() && !dirs.iter().any(|d| d == p) {
@@ -487,7 +592,12 @@ pub fn env_dirs(config: &crate::server::Config) -> Vec<PathBuf> {
     for a in &config.apps {
         add(&a.dir);
     }
-    dirs
+    let env = config
+        .apps
+        .iter()
+        .flat_map(|a| a.env.iter().cloned())
+        .collect();
+    Sources { dirs, env }
 }
 
 /// Put the canary in the environment, where every worker and every application Askr
@@ -511,11 +621,11 @@ pub fn plant_canary(settings: &Settings) {
 }
 
 /// Say at startup what is guarded — names only — and what is not.
-pub fn describe(settings: &Settings, dirs: &[PathBuf]) {
+pub fn describe(settings: &Settings, sources: &Sources) {
     if !settings.enabled {
         return;
     }
-    let (found, short) = collect(settings, dirs);
+    let (found, short) = collect(settings, sources);
     let mut names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
     names.dedup();
     tracing::info!(
@@ -569,18 +679,21 @@ pub fn note_unscanned() {
 }
 
 /// A response body scanned as it streams. On a hit it fails the transfer instead of
-/// sending the chunk: the client sees a truncated response, not the secret.
+/// sending the chunk: the client sees a truncated response, not the secret, nor the
+/// start of it — an end of a chunk that could begin one waits for the next chunk.
 pub struct GuardBody<B> {
     inner: B,
-    guard: &'static Guard,
+    guard: Arc<Guard>,
     scan: Stream,
     host: String,
     path: String,
     done: bool,
+    /// Trailers, sent after what was held.
+    trailers: Option<Frame<Bytes>>,
 }
 
 impl<B> GuardBody<B> {
-    pub fn new(inner: B, guard: &'static Guard, host: String, path: String) -> Self {
+    pub fn new(inner: B, guard: Arc<Guard>, host: String, path: String) -> Self {
         GuardBody {
             inner,
             guard,
@@ -588,7 +701,16 @@ impl<B> GuardBody<B> {
             host,
             path,
             done: false,
+            trailers: None,
         }
+    }
+
+    fn withhold(&mut self, hit: &Hit) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        self.done = true;
+        report(hit, &self.host, &self.path, true);
+        Poll::Ready(Some(Err(std::io::Error::other(
+            "output guard withheld the rest of this response",
+        ))))
     }
 }
 
@@ -604,28 +726,52 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         let this = self.get_mut();
-        if this.done {
-            return Poll::Ready(None);
-        }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    if let Some(hit) = this.scan.feed(this.guard, data) {
-                        this.done = true;
-                        report(&hit, &this.host, &this.path, true);
-                        return Poll::Ready(Some(Err(std::io::Error::other(
-                            "output guard withheld the rest of this response",
-                        ))));
-                    }
-                }
-                Poll::Ready(Some(Ok(frame)))
+        loop {
+            if let Some(t) = this.trailers.take() {
+                return Poll::Ready(Some(Ok(t)));
             }
-            other => other,
+            if this.done {
+                return Poll::Ready(None);
+            }
+            let frame = match std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(frame)) => frame,
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => {
+                    this.done = true;
+                    let rest = this.scan.finish();
+                    if rest.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(rest))));
+                }
+            };
+            match frame.into_data() {
+                Ok(data) => match this.scan.feed(&this.guard, &data) {
+                    Err(hit) => return this.withhold(&hit),
+                    // All of it held: wait for the next chunk.
+                    Ok(out) if out.is_empty() => continue,
+                    Ok(out) => return Poll::Ready(Some(Ok(Frame::data(out)))),
+                },
+                Err(frame) => {
+                    if let Some(hit) = frame
+                        .trailers_ref()
+                        .and_then(|t| this.guard.scan_header_map(t))
+                    {
+                        return this.withhold(&hit);
+                    }
+                    let rest = this.scan.finish();
+                    if rest.is_empty() {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                    this.trailers = Some(frame);
+                    return Poll::Ready(Some(Ok(Frame::data(rest))));
+                }
+            }
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.done || self.inner.is_end_stream()
+        self.trailers.is_none() && (self.done || (self.inner.is_end_stream() && !self.scan.holds()))
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -718,24 +864,126 @@ mod tests {
         assert!(g.scan(b"-----BEGIN RSA PRIVATE KEY-----\nMIIE").is_some());
     }
 
+    /// Feed `chunks` to a stream: what it sent, and what it found.
+    fn stream(g: &Guard, chunks: &[&[u8]]) -> (Vec<u8>, Option<Hit>) {
+        let mut s = Stream::default();
+        let mut sent = Vec::new();
+        for c in chunks {
+            match s.feed(g, &Bytes::copy_from_slice(c)) {
+                Ok(out) => sent.extend_from_slice(&out),
+                Err(hit) => return (sent, Some(hit)),
+            }
+        }
+        sent.extend_from_slice(&s.finish());
+        (sent, None)
+    }
+
     #[test]
-    fn a_secret_split_between_chunks_is_still_found() {
+    fn a_secret_split_between_chunks_is_found_and_none_of_it_sent() {
         let g = guard();
         let body = format!("{}{KEY}{}", "x".repeat(5000), "y".repeat(300));
-        for cut in [1, 4999, 5003, 5020, 5040, 5100] {
-            let mut s = Stream::default();
+        for cut in [1, 4999, 5000, 5001, 5003, 5007, 5020, 5040, 5100] {
             let (a, b) = body.as_bytes().split_at(cut);
-            let hit = s.feed(&g, a).or_else(|| s.feed(&g, b));
+            let (sent, hit) = stream(&g, &[a, b]);
             assert_eq!(
                 hit.map(|h| h.what).as_deref(),
                 Some("APP_KEY"),
                 "cut at {cut}"
             );
+            assert!(
+                sent.iter().all(|&b| b == b'x'),
+                "cut at {cut}: sent {:?}",
+                String::from_utf8_lossy(&sent[sent.len().saturating_sub(20)..])
+            );
         }
-        // A pattern whose tail arrives in the next chunk.
-        let mut s = Stream::default();
-        assert_eq!(s.feed(&g, b"key: sk_live_a1B2a1"), None);
-        assert!(s.feed(&g, b"B2a1B2a1B2a1B2a1B2a1B2 end").is_some());
+        // A pattern whose tail arrives in the next chunk: its prefix waits.
+        let (sent, hit) = stream(&g, &[b"key: sk_live_a1B2a1", b"B2a1B2a1B2a1B2a1B2a1B2 end"]);
+        assert!(hit.is_some());
+        assert_eq!(sent, b"key: ");
+    }
+
+    #[test]
+    fn a_stream_without_a_secret_is_sent_whole() {
+        let g = guard();
+        // Ends of chunks that could start a secret, and turn out not to.
+        let body = format!(
+            "{} base64:not-the-key correct-horse sk_live_short -----BEGIN PUBLIC KEY----- end",
+            "x".repeat(3000)
+        );
+        let bytes = body.as_bytes();
+        for step in [1, 2, 7, 64, 1000, bytes.len()] {
+            let chunks: Vec<&[u8]> = bytes.chunks(step).collect();
+            let (sent, hit) = stream(&g, &chunks);
+            assert_eq!(hit, None, "step {step}");
+            assert_eq!(sent, bytes, "step {step}");
+        }
+        // Held to the very end: sent when the body ends.
+        let (sent, hit) = stream(&g, &[b"page ", b"correct-horse"]);
+        assert_eq!((sent.as_slice(), hit), (&b"page correct-horse"[..], None));
+    }
+
+    /// The body ends while bytes are held: they are sent before the end, and before the
+    /// trailers.
+    #[tokio::test]
+    async fn a_guarded_body_sends_what_it_held_before_it_ends() {
+        use http_body_util::BodyExt;
+        struct Frames(std::collections::VecDeque<Frame<Bytes>>);
+        impl Body for Frames {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+                Poll::Ready(self.0.pop_front().map(Ok))
+            }
+            fn is_end_stream(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+        let g = Arc::new(guard());
+        let mut trailers = hyper::HeaderMap::new();
+        trailers.insert("x-checksum", "abc".parse().unwrap());
+        for with_trailers in [false, true] {
+            let mut frames: std::collections::VecDeque<_> = [
+                Frame::data(Bytes::from_static(b"one ")),
+                Frame::data(Bytes::from_static(b"two correct-")),
+            ]
+            .into();
+            if with_trailers {
+                frames.push_back(Frame::trailers(trailers.clone()));
+            }
+            let body = GuardBody::new(Frames(frames), g.clone(), "h".into(), "/".into());
+            let got = body.collect().await.unwrap();
+            assert_eq!(got.trailers().is_some(), with_trailers);
+            assert_eq!(&got.to_bytes()[..], b"one two correct-");
+        }
+    }
+
+    /// What Askr gives an application it runs (`[site.app] env`) is guarded like its
+    /// `.env`, by the same names.
+    #[test]
+    fn an_app_env_from_the_config_is_guarded() {
+        let settings = Settings {
+            enabled: true,
+            canary: DEFAULT_CANARY.into(),
+            ..Settings::default()
+        };
+        let sources = Sources {
+            dirs: Vec::new(),
+            env: vec![
+                (
+                    "STRIPE_WEBHOOK_SECRET".into(),
+                    "whsec_from_the_config_0123".into(),
+                ),
+                ("APP_NAME".into(), "a name, not a secret at all".into()),
+            ],
+        };
+        let (found, _) = collect(&settings, &sources);
+        assert!(found
+            .iter()
+            .any(|(n, v)| n == "STRIPE_WEBHOOK_SECRET" && v == "whsec_from_the_config_0123"));
+        assert!(!found.iter().any(|(n, _)| n == "APP_NAME"));
     }
 
     #[test]

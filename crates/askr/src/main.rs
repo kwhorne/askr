@@ -807,7 +807,7 @@ fn main() -> anyhow::Result<()> {
             // Before anything forks or starts: every worker and every application Askr
             // runs inherits the canary from here.
             guard::plant_canary(&r.config.output_guard);
-            guard::describe(&r.config.output_guard, &guard::env_dirs(&r.config));
+            guard::describe(&r.config.output_guard, &guard::sources(&r.config));
             if !r.config.sandbox_hide.is_empty() {
                 let list = |v: &[PathBuf]| {
                     v.iter()
