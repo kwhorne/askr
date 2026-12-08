@@ -28,8 +28,8 @@
 
 services:
   askr:
-    # Pin an exact version in anything that matters. `:1.12` follows patches.
-    image: ghcr.io/kwhorne/askr:1.12
+    # Pin an exact version in anything that matters. `:1.13` follows patches.
+    image: ghcr.io/kwhorne/askr:1.13
 
     # The entrypoint is Askr's launcher, so the command starts at `serve` —
     # no leading `askr`.

@@ -36,7 +36,7 @@ Download the tarball for your architecture from the
 
 ```bash
 cd /tmp
-VER=v1.12.0
+VER=v1.13.0
 ARCH=$(uname -m)            # x86_64 or aarch64
 curl -fsSLO https://github.com/kwhorne/askr/releases/download/$VER/askr-${VER#v}-linux-$ARCH.tar.gz
 curl -fsSLO https://github.com/kwhorne/askr/releases/download/$VER/askr-${VER#v}-linux-$ARCH.tar.gz.minisig

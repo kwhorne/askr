@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.12.0; ARCH=$(uname -m)
+VER=v1.13.0; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.12.0     # or :1.12 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.13.0     # or :1.13 to follow patches
 ```
 
-Pin the **exact** version in production and bump it deliberately. `:1.12` follows
+Pin the **exact** version in production and bump it deliberately. `:1.13` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.12.0-full`) are the same server built with the optional features
+The `-full` tags (`1.13.0-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,27 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.13.0
+
+**Nothing to change.** Only `sandbox_learn` behaves differently, and it is off unless
+set.
+
+Worth adopting: if Askr runs a Laravel Rust application, run a staging day with
+`--sandbox-learn`. Then set its `sandbox_write`, `sandbox_connect` and `sandbox_hide`
+from the `[server.app]` or `[site.app]` section of `askr sandbox-report` (see
+[Sandbox](SANDBOX.md#learn-what-the-application-needs)).
+
+What you may notice, while learning only:
+
+- **The applications' own sandbox is off.** Their `sandbox_write`, `sandbox_connect` and
+  `sandbox_hide` are not enforced while `sandbox_learn` watches, as the workers' already
+  were not. `/api/status` says so under `apps[].sandbox.missing`. The egress key files
+  stay hidden from them.
+- **Learning is refused beside an application's `sandbox_required`**, as it already was
+  beside the server's.
+- **Each watched system call of an application waits for the master**, as the workers'
+  do: about 10–15 µs each. Staging, not production.
 
 ### To 1.12.0
 

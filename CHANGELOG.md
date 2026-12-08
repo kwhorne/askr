@@ -3,7 +3,18 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.13.0 — 2026-12-08
+
+Learn the sandbox for a Laravel Rust application, not only for PHP.
+
+`sandbox_learn` now watches the applications Askr runs (`[server.app]`, `[site.app]`) as
+well as the PHP workers. `askr sandbox-report` suggests each application's
+`sandbox_write`, `sandbox_connect` and `sandbox_hide` in a section of its own, with paths
+relative to the application, so the suggestion holds after a deploy.
+
+This was checked with an end-to-end test on Linux that fails without the change. Nothing
+changes unless `sandbox_learn` is set; see
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1130).
 
 ### Added
 
