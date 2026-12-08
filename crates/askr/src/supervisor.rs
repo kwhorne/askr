@@ -1219,8 +1219,14 @@ extern "C" fn cow_ready_trampoline(ctx: *mut c_void) -> c_int {
             }
         }
 
-        // Autoscale on the shared queue-depth signal (~ every second).
+        // Presence members of a worker that died without saying goodbye, as the
+        // master does it (~ every 2 s).
         tick = tick.wrapping_add(1);
+        if cc.config.pusher && tick % 40 == 0 {
+            crate::pusher::sweep_presence(&cc.config.pusher_apps);
+        }
+
+        // Autoscale on the shared queue-depth signal (~ every second).
         if autoscale && !SHUTDOWN.load(Ordering::SeqCst) && tick % 20 == 0 {
             let alive = CHILDREN
                 .iter()

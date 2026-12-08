@@ -13,9 +13,12 @@
 //! announced as gone.
 //!
 //! Limits, Pusher's where it has one: `user_id` 128 bytes, `user_info` 1 KB, 100 members
-//! per channel; channel names 64 bytes, as for every event the ring carries. Members are
-//! known per Askr instance: with the SQL broadcast backend spanning several machines, each
-//! lists only the members connected to it.
+//! per channel; channel names 64 bytes, as for every event the ring carries. One user may
+//! hold [`MAX_PER_USER`] subscriptions in an app, so that one signed-in user opening
+//! sockets cannot fill the table for everyone. Members are known per Askr instance: with
+//! the SQL broadcast backend spanning several machines, each lists only the members
+//! connected to it, and announces only those — a member event carries the instance it
+//! came from, and the others pass it by.
 
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -27,6 +30,9 @@ pub const MAX_MEMBERS: usize = 100;
 const CHAN_MAX: usize = crate::broadcast::CHAN_MAX;
 /// Presence subscriptions one instance holds, every channel and app together.
 const SLOTS: usize = 4096;
+/// Presence subscriptions one user holds in one app, every channel and connection
+/// together: many tabs, each in a few channels.
+pub const MAX_PER_USER: usize = 64;
 
 #[repr(C)]
 struct Slot {
@@ -54,6 +60,8 @@ struct Table {
     /// change, and a subscriber skips those its snapshot already holds — else a user who
     /// was there all along could be announced as joining, from an event still on its way.
     version: u64,
+    /// This instance, for the member events it announces: random, set by the master.
+    node: u64,
     slots: [Slot; SLOTS],
 }
 
@@ -80,7 +88,28 @@ pub fn init() {
         tracing::warn!("presence: mmap failed; presence channels will list no members");
         return;
     }
+    let mut raw = [0u8; 8];
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw))
+        .is_ok();
+    let node = if random {
+        u64::from_ne_bytes(raw)
+    } else {
+        // Different enough between machines for what it is used for.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        t ^ u64::from(std::process::id()).rotate_left(32)
+    };
+    // SAFETY: just mapped; nothing else has it yet.
+    unsafe { (*(p as *mut Table)).node = node.max(1) };
     TABLE.store(p as *mut Table, Ordering::SeqCst);
+}
+
+/// This instance's id, which its member events carry; 0 without a table.
+pub fn node() -> u64 {
+    // SAFETY: mapped for the life of the process; written once before the first fork.
+    table().map_or(0, |t| unsafe { (*t).node })
 }
 
 fn table() -> Option<*mut Table> {
@@ -133,6 +162,8 @@ pub enum Refused {
     ChannelFull,
     /// Every slot of the table is taken.
     TableFull,
+    /// The user holds [`MAX_PER_USER`] subscriptions in the app already.
+    UserLimit,
 }
 
 impl std::fmt::Display for Refused {
@@ -140,6 +171,10 @@ impl std::fmt::Display for Refused {
         match self {
             Refused::ChannelFull => write!(f, "presence channel is full ({MAX_MEMBERS} members)"),
             Refused::TableFull => f.write_str("too many presence subscriptions on this server"),
+            Refused::UserLimit => write!(
+                f,
+                "this user is in too many presence channels at once ({MAX_PER_USER})"
+            ),
         }
     }
 }
@@ -267,10 +302,14 @@ unsafe fn join_in(
     let mut members: Vec<Member> = Vec::new();
     let mut already = false;
     let mut free = None;
+    let mut held = 0;
     for (i, s) in slots.iter().enumerate() {
         if s.pid == 0 {
             free.get_or_insert(i);
             continue;
+        }
+        if s.app == app && &s.id[..s.id_len as usize] == member.id.as_bytes() {
+            held += 1;
         }
         if !here(s) {
             continue;
@@ -289,6 +328,9 @@ unsafe fn join_in(
     if !already {
         if first && members.len() >= MAX_MEMBERS {
             return Err(Refused::ChannelFull);
+        }
+        if held >= MAX_PER_USER {
+            return Err(Refused::UserLimit);
         }
         let i = free.ok_or(Refused::TableFull)?;
         let s = &mut slots[i];
@@ -484,6 +526,32 @@ mod tests {
             leave_at(t, 0, "presence-room", sock(11, 7)),
             [(0, "presence-room".to_string(), "1".to_string())]
         );
+    }
+
+    /// One signed-in user opening sockets fills their own share, not the table: the
+    /// subscription past it is refused, and everyone else still gets in.
+    #[test]
+    fn one_user_cannot_fill_the_table() {
+        let t = local();
+        let shop = app_tag(Some("shop"));
+        for i in 0..MAX_PER_USER {
+            let ch = format!("presence-room-{}", i % 8);
+            join_at(t, shop, &ch, sock(10, i as u64 + 1), &m("1", "Ada"));
+        }
+        let over = unsafe { join_in(t, shop, b"presence-room-0", sock(10, 999), &m("1", "Ada")) };
+        assert_eq!(over, Err(Refused::UserLimit));
+        // Another user, and the same user id in another app, are not held back.
+        join_at(t, shop, "presence-room-0", sock(11, 1), &m("2", "Bo"));
+        join_at(
+            t,
+            app_tag(Some("blog")),
+            "presence-room-0",
+            sock(11, 2),
+            &m("1", "Ada"),
+        );
+        // A tab that closes makes room again.
+        leave_at(t, shop, "presence-room-0", sock(10, 1));
+        join_at(t, shop, "presence-room-0", sock(10, 999), &m("1", "Ada"));
     }
 
     #[test]

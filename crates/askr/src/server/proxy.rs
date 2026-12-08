@@ -169,6 +169,14 @@ impl Upstream {
         })
     }
 
+    /// The upstream sent a response's head. For an application Askr runs, that is how
+    /// the master tells a busy server from a hung one.
+    fn answered(&self) {
+        if let Some((_, slot)) = &self.managed {
+            crate::managed::note_answer(*slot);
+        }
+    }
+
     /// Where requests go, for `askr why` and the startup log.
     pub fn describe(&self) -> String {
         match &self.managed {
@@ -338,6 +346,7 @@ where
             };
             match tokio::time::timeout(up.timeout, client.request(request)).await {
                 Ok(Ok(resp)) => {
+                    up.answered();
                     return response(
                         resp,
                         head_request,
@@ -613,7 +622,10 @@ where
     };
     tokio::select! {
         r = send => match r {
-            Ok(resp) => response(resp, head_request, ctx.accept_encoding, (ctx.authority, path)).await,
+            Ok(resp) => {
+                up.answered();
+                response(resp, head_request, ctx.accept_encoding, (ctx.authority, path)).await
+            }
             Err(e) if chain_has::<TooLarge>(&e) => text(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "askr: request body too large",

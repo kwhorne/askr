@@ -51,9 +51,11 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   `member_added` / `member_removed` (`joining` / `leaving`) when a user's first
   connection joins or their last one leaves — across every worker, per
   `[[pusher.app]]`. A user with several tabs is one member. The members of a worker
-  that is killed are removed by the master and announced as gone. Pusher's limits:
-  `user_id` 128 bytes, `user_info` 1 KB, 100 members per channel. Members are per
-  instance. See [docs/FEATURES.md](docs/FEATURES.md#presence-channels).
+  that is killed are removed by the master (or the `--cow` template) and announced as
+  gone. Pusher's limits: `user_id` 128 bytes, `user_info` 1 KB, 100 members per
+  channel; and 64 subscriptions per user in an app, so one user can't fill the
+  instance's 4,096. Members are per instance, and so are their events under the SQL
+  broadcast backend. See [docs/FEATURES.md](docs/FEATURES.md#presence-channels).
 
 - **Egress proxy** (`[[egress.route]]`): API keys PHP never sees. The application calls
   `http://127.0.0.1:9180/{route}/…`, and Askr adds the key from `secret_file` and sends
@@ -124,6 +126,20 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   the listening socket with the release they had, and nothing to stop them. On Linux
   every process the master forks now gets `SIGTERM` when it dies and drains; elsewhere
   web workers notice within a second.
+- **What an application's process started outlived it.** Askr signalled only the
+  processes it started for a `[server.app]` / `[site.app]`, not what those started: a
+  worker the server forked, the `schedule:run` the scheduler spawned. On a deploy, a
+  replacement or a stop they kept running the old build, holding its port. Every signal
+  now goes to the process group each of them leads, what outlives its leader is stopped
+  and killed after `drain`, and a stop waits for all of it.
+- **A busy application could be taken for a hung one.** A server whose `/up` was slow
+  under load was replaced, starting a second process at the worst moment and cutting
+  long requests. A server that answers the workers' requests while its `/up` does not is
+  now busy, not hung, and is left alone. One that hangs while a deploy's `release`
+  commands run is noticed then, and replaced at once if that deploy fails.
+- **A reload asked for before the first start ran `release` twice.** A `SIGHUP` or
+  `POST /api/reload` before the applications had started was a second deploy right after
+  the first start. The first start takes the newest build anyway; the request is dropped.
 - **A stop could restart the application Askr runs.** The stop signal reaches a
   `[server.app]` / `[site.app]` server at once; one that exited at once could be reaped
   before the master knew it was stopping, and was taken for a crash: logged as an error,

@@ -5177,6 +5177,8 @@ version = open(os.path.join(base, "version")).read().strip()
 pid = os.getpid()
 if cmd == "migrate":
     note(f"migrate {version}")
+    if os.path.exists(os.path.join(base, "slow-migrate")):
+        time.sleep(4)
     sys.exit(1 if os.path.exists(os.path.join(base, "fail-migrate")) else 0)
 if cmd in ("queue:work", "schedule:work"):
     note(f"{cmd} {version} {pid} start")
@@ -5188,6 +5190,11 @@ if cmd in ("queue:work", "schedule:work"):
         time.sleep(1)
 time.sleep(0.5)
 up = 500 if os.path.exists(os.path.join(base, "never-up")) else 200
+# A process of its own that it starts and never stops, as a server's worker might be.
+child = None
+if os.path.exists(os.path.join(base, "spawn-child")):
+    import subprocess
+    child = subprocess.Popen(["sleep", "300"]).pid
 def try_write(rel):
     try:
         with open(os.path.join(base, rel), "w") as f:
@@ -5225,8 +5232,10 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/up" and os.path.exists(os.path.join(base, "sick")):
             status, body = 500, b"database down"
         else:
+            if self.path == "/up" and os.path.exists(os.path.join(base, "slow-up")):
+                time.sleep(2.5)
             status, body = (up, b"up") if self.path == "/up" else (
-                200, f"version={version} pid={pid} base={base}".encode())
+                200, f"version={version} pid={pid} base={base} child={child}".encode())
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -5279,6 +5288,27 @@ fn point_current(app: &std::path::Path, version: &str) {
 
 fn alive(pid: i32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+/// Alive and not a zombie: an orphan's new parent may never reap it (a container's
+/// `sleep` as pid 1), and a zombie has stopped all the same.
+fn running(pid: i32) -> bool {
+    if !alive(pid) {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z')),
+        Err(_) => true,
+    }
+}
+
+fn child_in(body: &str) -> i32 {
+    body.split_whitespace()
+        .find_map(|w| w.strip_prefix("child="))
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0)
 }
 
 fn pid_in(body: &str) -> i32 {
@@ -5778,6 +5808,184 @@ listen = "127.0.0.1:{ADMIN}"
     );
     // The queue worker is the same build and was never touched.
     assert_eq!(fake_log(&log).matches("queue:work 1").count(), 1);
+}
+
+/// What an application's process starts is its own business, but it stops with it: a
+/// deploy, and a stop, reach every process in the group the process Askr started leads.
+#[test]
+fn what_an_app_starts_stops_with_it() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("app-group");
+    let app = dir.join("app");
+    let log = dir.join("fake.log");
+    fake_release(&app, "1", &["spawn-child"]);
+    fake_release(&app, "2", &["spawn-child"]);
+    point_current(&app, "1");
+    let mut s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+drain = 2
+env = { FAKE_LOG = "{LOG}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LOG}", log.to_str().unwrap()),
+    );
+    let r = get(s.port, "/");
+    assert!(
+        r.body.starts_with("version=1"),
+        "{}\n{}",
+        r.body,
+        s.log_contents()
+    );
+    let first = child_in(&r.body);
+    assert!(running(first), "{}", r.body);
+
+    point_current(&app, "2");
+    s.signal(libc::SIGHUP);
+    wait_for("version 2", Duration::from_secs(10), || {
+        get(s.port, "/").body.starts_with("version=2")
+    });
+    wait_for(
+        "the old build's own process to stop",
+        Duration::from_secs(8),
+        || !running(first),
+    );
+
+    let second = child_in(&get(s.port, "/").body);
+    assert!(running(second));
+    s.stop_gracefully();
+    assert!(!running(second), "left running after Askr stopped");
+}
+
+/// A server that does not answer `/up` in time but answers the requests the workers
+/// send it is busy, not hung, and is not replaced.
+#[test]
+fn a_busy_app_is_not_taken_for_a_hung_one() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("busy-app");
+    let app = dir.join("app");
+    let log = dir.join("fake.log");
+    let rel = fake_release(&app, "1", &[]);
+    point_current(&app, "1");
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+health_interval = 1
+health_timeout = 1
+health_failures = 2
+env = { FAKE_LOG = "{LOG}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LOG}", log.to_str().unwrap()),
+    );
+    let first = pid_in(&get(s.port, "/").body);
+    assert!(first > 0, "{}", s.log_contents());
+    std::fs::write(rel.join("slow-up"), "").unwrap();
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        let r = get(s.port, "/");
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            pid_in(&r.body),
+            first,
+            "replaced while busy\n{}",
+            s.log_contents()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let st: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    assert_eq!(st["apps"][0]["hangs"], 0, "{st}");
+    assert!(
+        s.log_contents().contains("busy, not hung"),
+        "{}",
+        s.log_contents()
+    );
+}
+
+/// A server that stops answering while a deploy's `release` runs is noticed then; when
+/// that deploy fails, the server is replaced with its own build.
+#[test]
+fn a_hang_during_a_failed_deploy_is_still_replaced() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("hung-deploy");
+    let app = dir.join("app");
+    let log = dir.join("fake.log");
+    fake_release(&app, "1", &[]);
+    fake_release(&app, "2", &["slow-migrate", "fail-migrate"]);
+    point_current(&app, "1");
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+release = ["migrate --force"]
+drain = 2
+health_interval = 1
+health_timeout = 1
+health_failures = 2
+env = { FAKE_LOG = "{LOG}" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LOG}", log.to_str().unwrap()),
+    );
+    let first = pid_in(&get(s.port, "/").body);
+    assert!(first > 0, "{}", s.log_contents());
+    point_current(&app, "2");
+    s.signal(libc::SIGHUP);
+    wait_for("the release to start", Duration::from_secs(5), || {
+        fake_log(&log).contains("migrate 2")
+    });
+    unsafe { libc::kill(first, libc::SIGSTOP) };
+    wait_for("a replacement to serve", Duration::from_secs(20), || {
+        let r = get(s.port, "/");
+        r.status == 200 && pid_in(&r.body) != first
+    });
+    let r = get(s.port, "/");
+    assert!(r.body.starts_with("version=1"), "its own build: {}", r.body);
+    let log = s.log_contents();
+    assert!(log.contains("during a deploy"), "{log}");
+    wait_for(
+        "the hung process to be killed",
+        Duration::from_secs(8),
+        || !running(first),
+    );
 }
 
 /// A reload drains every worker. A WebSocket on one is told so — `1001 going away` —
