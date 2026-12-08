@@ -591,6 +591,33 @@ impl Drop for Server {
     }
 }
 
+/// How many running processes have `needle` in their command line.
+fn processes_with(needle: &str) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc")
+            .map(|d| {
+                d.flatten()
+                    .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+                    .filter(|c| String::from_utf8_lossy(c).contains(needle))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-axo", "stat=,command="])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            // A zombie waiting for its parent to reap it is not left running.
+            .filter(|l| l.contains(needle) && !l.trim_start().starts_with('Z'))
+            .count()
+    }
+}
+
 /// A page that is cacheable and prints something different every render, so a
 /// cache hit is provable by comparing bodies.
 const TOKEN_APP: &str = r#"<?php
@@ -602,6 +629,88 @@ echo $uri . " " . bin2hex(random_bytes(4));
 "#;
 
 // --- tests ---------------------------------------------------------------
+
+/// A SIGTERM while the workers are still being forked stops all of them. The master
+/// used to install its handlers only after the fork storm, so a signal then met the
+/// default action: the master died at once and the workers forked so far ran on with
+/// nobody to stop them (`systemctl stop` right after a start; a test that is done
+/// quickly). The signal goes in as the master logs the k-th worker forked, for several
+/// k, and no run may leave a process.
+#[test]
+fn a_sigterm_during_startup_leaves_no_worker_behind() {
+    let dir = unique_dir("startup-sigterm");
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::write(dir.join("app/index.php"), "<?php echo 'ok';").unwrap();
+    let cfg = dir.join("askr.toml");
+    let needle = cfg.to_str().unwrap().to_string();
+    for after in [1usize, 1, 2, 4, 8, 12, 15, 16] {
+        std::fs::write(
+            &cfg,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:{}\"\nroot = \"{}\"\nworkers = \"16\"\n",
+                free_port(),
+                dir.join("app").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_askr"))
+            .args(["serve", "--config", &needle])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run askr");
+        // Read the log on a thread of its own, to the end, so the master never blocks
+        // on a full pipe; count the forks as they are logged.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if line.contains("spawned") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let mut seen = 0;
+        while seen < after && rx.recv_timeout(Duration::from_secs(20)).is_ok() {
+            seen += 1;
+        }
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let exited = loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Workers that were told finish within moments of the master; give them that.
+        let mut left = processes_with(&needle);
+        let settle = Instant::now() + Duration::from_secs(3);
+        while left > 0 && Instant::now() < settle {
+            std::thread::sleep(Duration::from_millis(50));
+            left = processes_with(&needle);
+        }
+        if left > 0 {
+            // Don't leave them running past this test.
+            let _ = Command::new("pkill").args(["-f", &needle]).status();
+        }
+        drop(reader);
+        assert_eq!(seen, after, "askr never logged {after} workers forked");
+        assert!(
+            exited,
+            "SIGTERM after {after} forks: the master did not exit in 10 s"
+        );
+        assert_eq!(
+            left, 0,
+            "SIGTERM after {after} forks: processes left running"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// A response that varies on a header the key does not cover used to be refused
 /// outright — `Vary: Accept-Language` cost hit rate instead of correctness. It is now
