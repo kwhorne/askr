@@ -99,9 +99,11 @@ rate        = 120        # requests a minute
 - **`paths`**: each entry allows itself and what lies below it. `/v1/chat` allows
   `/v1/chat/completions` but not `/v1/chatter`; end it with `/` (`/v1/models/`) to
   allow only what is below. Anything else is a `403`. With `paths` set, a path with an
-  encoded `/` or `\` (`%2F`, `%5C`) is refused too, so an API that decodes them can't be
-  led out of the prefix.
-- **`methods`**: anything else is a `405`, with `Allow` listing what is.
+  encoded `/`, `\` or `%` (`%2F`, `%5C`, `%25`) is refused too, so an API that decodes
+  them, once or twice, can't be led out of the prefix.
+- **`methods`**: anything else is a `405`, with `Allow` listing what is. A header that
+  asks the API for another method (`X-HTTP-Method-Override`, `X-HTTP-Method`,
+  `X-Method-Override`) is dropped, so the method checked is the one the API runs.
 - **`rate`**: a token bucket per route. A burst of up to `rate` requests goes through at
   once, and after that one request per `60 / rate` seconds. Over it is a `429` with
   `Retry-After` in seconds; the request isn't sent. The limit is per Askr instance and
@@ -154,17 +156,25 @@ Http::withOptions(['curl' => [CURLOPT_UNIX_SOCKET_PATH => '/run/askr/egress.sock
 
 ## What happens to a request
 
+- `TRACE` and `CONNECT` are a `405` on every route, and `methods` can't allow them:
+  `TRACE` would echo the request, key included, back to the application.
 - The first path segment picks the route. The rest of the path and the query go to
   `target`. A path with `..` or `.` segments (plain or percent-encoded) is a `400`, and a
   name no route has is a `404`. Then the route's [limits](#limits): `405`, `403`, `429`.
-- The client's own `Authorization`, the route's header, cookies, and `X-Forwarded-*` /
-  `Forwarded` are dropped, so the API never learns the visitor's address from it. `Host`
+- The client's own `Authorization`, the route's header, cookies, method overrides, and
+  `X-Forwarded-*` / `Forwarded` are dropped, so the API never learns the visitor's address
+  from it. `Host`
   is the target's. Everything else passes through, the body included.
 - Redirects are not followed; the application gets them as they are.
 - Responses stream: a streamed completion (SSE) reaches the application as it is
   written.
 - An API that doesn't answer is a `502`. One that doesn't answer in `timeout` is a `504`.
-  A route whose key file can't be read answers `503` and sends nothing.
+  A route whose key file can't be read answers `503` and sends nothing. A key file must
+  be a regular file of at most 16 KB.
+- The proxy serves up to 1024 connections at once; the next waits to be accepted. A
+  client has 30 seconds to send a request's headers, and an idle keep-alive connection
+  is closed after 30 seconds. A connection it can't accept (out of file descriptors) is
+  logged and the proxy goes on.
 
 `GET /api/status` lists each route under `egress[]`: `forwarded` (the API answered,
 whatever the status), `failed` (it didn't), `refused` (no key, or a method or path the
@@ -173,7 +183,8 @@ route doesn't allow), `limited` (over `rate`), and `secret`: `loaded`, `missing`
 
 Every forwarded call is logged at `info` with the route, method, path, status and time
 taken. The query string isn't logged, since the application may have put something in
-it. A refused or limited call is logged as a warning.
+it. A refused or limited call, an unknown route and a missing key are logged as a
+warning.
 
 ## Rotating a key
 
