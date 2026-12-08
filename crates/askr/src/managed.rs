@@ -997,9 +997,14 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
         // SAFETY: prctl and the two calls in `enter_child` are async-signal-safe. If the
         // master dies without its shutdown path (SIGKILL, OOM), the application is told to
         // stop instead of holding its port forever.
+        let master = unsafe { libc::getpid() };
         unsafe {
             c.pre_exec(move || {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                // The master died before that took hold: nothing would ever stop it.
+                if libc::getppid() != master {
+                    libc::_exit(0);
+                }
                 if fd >= 0 {
                     crate::sandbox::enter_child(fd, own_proc)?;
                 }

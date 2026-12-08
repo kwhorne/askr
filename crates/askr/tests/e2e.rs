@@ -712,6 +712,70 @@ fn a_sigterm_during_startup_leaves_no_worker_behind() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A master that dies without its shutdown path — SIGKILL, the OOM killer — takes its
+/// workers and its egress proxy with it. They used to keep running: still accepting on
+/// the listening socket with the release they had, and with nothing left to stop them.
+#[test]
+fn a_master_that_is_killed_takes_its_workers_with_it() {
+    let dir = unique_dir("master-killed");
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::write(dir.join("app/index.php"), "<?php echo 'ok';").unwrap();
+    let keys = unique_dir("master-killed-keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let key = keys.join("api.key");
+    std::fs::write(&key, "sk-test").unwrap();
+    let cfg = dir.join("askr.toml");
+    let needle = cfg.to_str().unwrap().to_string();
+    let port = free_port();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:{port}\"\nroot = \"{}\"\nworkers = \"4\"\n\n\
+             [egress]\nlisten = \"127.0.0.1:{}\"\n\n\
+             [[egress.route]]\nname = \"api\"\ntarget = \"http://127.0.0.1:9\"\n\
+             secret_file = \"{}\"\n",
+            dir.join("app").to_str().unwrap(),
+            free_port(),
+            key.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_askr"))
+        .args(["serve", "--config", &needle])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run askr");
+    // Drain the log so nobody blocks on a full pipe, the workers included once the
+    // master is gone.
+    let out = child.stdout.take().unwrap();
+    let reader =
+        std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).count());
+    wait_for("askr to serve", Duration::from_secs(20), || {
+        get(port, "/").body == "ok" && processes_with(&needle) >= 6
+    });
+
+    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    let _ = child.wait();
+    // Idle workers drain at once; elsewhere than Linux they notice within a second.
+    let mut left = processes_with(&needle);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while left > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        left = processes_with(&needle);
+    }
+    if left > 0 {
+        let _ = Command::new("pkill").args(["-f", &needle]).status();
+    }
+    drop(reader);
+    assert_eq!(
+        left, 0,
+        "processes left running after the master was killed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&keys);
+}
+
 /// A response that varies on a header the key does not cover used to be refused
 /// outright — `Vary: Accept-Language` cost hit rate instead of correctness. It is now
 /// stored as a variant per value, and a request gets its own language back, cached.

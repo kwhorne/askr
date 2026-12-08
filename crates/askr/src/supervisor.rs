@@ -453,6 +453,7 @@ pub(crate) fn supervise(
             }
         }
         let mask = block_lifecycle_signals();
+        let master = unsafe { libc::getpid() };
         // SAFETY: fork before any tokio runtime exists on this thread; the child
         // builds its own. Only async-signal-safe work runs pre-exec.
         match unsafe { libc::fork() } {
@@ -466,6 +467,7 @@ pub(crate) fn supervise(
                     libc::signal(libc::SIGHUP, libc::SIG_IGN);
                     libc::signal(libc::SIGTERM, libc::SIG_DFL);
                 }
+                die_with_parent(master);
                 restore_signals(&mask);
                 MY_SLOT.store(i, Ordering::SeqCst);
                 // Which application's shared memory this process talks to.
@@ -1162,9 +1164,10 @@ extern "C" fn cow_ready_trampoline(ctx: *mut c_void) -> c_int {
         for (i, child) in CHILDREN.iter().enumerate().take(desired) {
             if !SHUTDOWN.load(Ordering::SeqCst) && child.load(Ordering::SeqCst) == 0 {
                 let mask = block_lifecycle_signals();
+                let template = unsafe { libc::getpid() };
                 match unsafe { libc::fork() } {
                     0 => {
-                        cow_child_setup(cc, &mask);
+                        cow_child_setup(cc, &mask, template);
                         return 0; // child returns to PHP → serves the warm app
                     }
                     -1 => tracing::error!(worker = i, "cow fork failed"),
@@ -1260,12 +1263,13 @@ extern "C" fn cow_ready_trampoline(ctx: *mut c_void) -> c_int {
 
 /// In a forked CoW worker: install its serving bridge and spawn its tokio
 /// runtime + accept loop, then return so the inherited PHP serving loop runs.
-pub(crate) fn cow_child_setup(cc: &CowCtx, mask: &libc::sigset_t) {
+pub(crate) fn cow_child_setup(cc: &CowCtx, mask: &libc::sigset_t, template: libc::pid_t) {
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_IGN);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
+    die_with_parent(template);
     restore_signals(mask);
     if cc.config.sandbox {
         crate::sandbox::apply_or_refuse(&crate::sandbox::SandboxConfig {
@@ -1426,6 +1430,39 @@ pub(crate) fn block_lifecycle_signals() -> libc::sigset_t {
 pub(crate) fn restore_signals(old: &libc::sigset_t) {
     // SAFETY: restores a mask `block_lifecycle_signals` returned.
     unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+}
+
+/// The process that forked this one, recorded by [`die_with_parent`]. 0 in a process
+/// nothing of Askr's forked (the master, single-process mode).
+static PARENT: AtomicI32 = AtomicI32::new(0);
+
+/// In a child, right after the fork: stop when `parent` dies, also when it dies without
+/// its shutdown path (SIGKILL, the OOM killer). Until now the workers outlived it, kept
+/// serving the listening socket with the release they had, and nothing would stop them.
+///
+/// Linux sends SIGTERM when the parent dies, so a worker drains as on a stop. Other
+/// systems have no such signal; a web worker looks for itself ([`parent_gone`]). The
+/// parent may have died between the fork and here, before anything would tell this
+/// process: then it exits now.
+///
+/// The fork must come from a thread that lives as long as the parent: Linux signals
+/// when the forking *thread* ends. Askr forks from its main thread.
+pub(crate) fn die_with_parent(parent: libc::pid_t) {
+    PARENT.store(parent, Ordering::SeqCst);
+    // SAFETY: prctl, getppid and _exit are async-signal-safe.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        if libc::getppid() != parent {
+            libc::_exit(0);
+        }
+    }
+}
+
+/// The process that forked this one is gone.
+pub(crate) fn parent_gone() -> bool {
+    let parent = PARENT.load(Ordering::Relaxed);
+    parent > 0 && unsafe { libc::getppid() } != parent
 }
 
 pub(crate) fn install_signals() {

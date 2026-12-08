@@ -126,6 +126,11 @@ The master process:
   resilience.
 - handles signals: `SIGINT`/`SIGTERM` drain and shut down; `SIGHUP` triggers a
   graceful **rolling reload**.
+- takes its processes with it if it dies without shutting down (`SIGKILL`, the OOM
+  killer). On Linux every process it forks gets `SIGTERM` when it dies, and drains as
+  on a stop. Elsewhere, web workers and the egress proxy check for it every second;
+  queue workers, the scheduler and `[[sidecar]]` commands don't, so stop them by hand
+  after a killed master on macOS.
 - optionally runs the **admin** server (status + reload) in its own thread.
 
 ### Graceful recycling & rolling reload
