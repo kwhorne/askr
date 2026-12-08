@@ -90,6 +90,12 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
     without a declared length, and `upstream_timeout` counts from the end of the body.
     16 uploads of 8 MB at once: a worker's peak memory 170–190 MB → 36 MB.
 
+- **Pusher events go straight to their subscribers.** Each worker looked at every one of
+  its WebSocket connections for every event, under the hub's lock. It now keeps an index
+  of who is subscribed to which channel of which app: an event costs 4.6 µs with 10,000
+  connections in a worker instead of at least 90, and 11 µs with 50,000 instead of at
+  least 570.
+
 ### Fixed
 
 - **Streamed responses stalled on Nagle's algorithm.** Askr didn't set `TCP_NODELAY` on
