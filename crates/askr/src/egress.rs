@@ -622,9 +622,16 @@ const MAX_KEY: u64 = 16 * 1024;
 
 /// The header value for `r`: its file's contents, without the trailing newline an editor
 /// leaves, put into `value`. Never logged.
+///
+/// Every copy of the key made here is wiped when it is let go: the file's contents and
+/// the header text at once, and the header value's own bytes when the last request
+/// that carries it is done with it — after a rotation, the old key does not linger in
+/// freed memory. Copies outside Askr's hands are not: hyper's and rustls's write buffers,
+/// and the guard, which holds the key to look for it in answers.
 fn read_key(r: &Route) -> Result<Key, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    use zeroize::Zeroizing;
     // Non-blocking, so a FIFO put where the key should be can't hang the proxy in
     // `open`; then only a regular file, and only as much of it as a key can be.
     let f = std::fs::OpenOptions::new()
@@ -635,7 +642,9 @@ fn read_key(r: &Route) -> Result<Key, String> {
     if !f.metadata().map_err(|e| e.kind().to_string())?.is_file() {
         return Err("not a regular file".into());
     }
-    let mut raw = String::new();
+    // Room for all of it up front: a buffer that grew would leave the key's start in
+    // the smaller one it left behind, unwiped.
+    let mut raw = Zeroizing::new(String::with_capacity(MAX_KEY as usize + 64));
     f.take(MAX_KEY + 1)
         .read_to_string(&mut raw)
         .map_err(|e| e.kind().to_string())?;
@@ -646,14 +655,38 @@ fn read_key(r: &Route) -> Result<Key, String> {
     if key.is_empty() {
         return Err("the file is empty".into());
     }
-    let mut v = HeaderValue::from_str(&r.value.replace("{secret}", key))
+    let text = Zeroizing::new(r.value.replace("{secret}", key).into_bytes());
+    let mut v = HeaderValue::from_maybe_shared(Bytes::from_owner(Wiped(text)))
         .map_err(|_| "the key is not a valid header value".to_string())?;
     v.set_sensitive(true);
-    let guard = crate::guard::Guard::new(&[(r.name.clone(), key.to_string())], None, false);
+    let mut secret = [(r.name.clone(), key.to_string())];
+    let guard = crate::guard::Guard::new(&secret, None, false);
+    zeroize::Zeroize::zeroize(&mut secret[0].1);
     Ok(Key {
         header: v,
         guard: guard.map(Arc::new),
     })
+}
+
+/// A key's bytes, wiped when the last header value that shares them is dropped.
+struct Wiped(zeroize::Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for Wiped {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        WIPED.with(|w| w.set(w.get() + 1));
+    }
 }
 
 type Client = hyper_util::client::legacy::Client<
@@ -1392,6 +1425,37 @@ mod tests {
             .unwrap_err()
             .contains("regular"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The key's bytes are wiped when the last request that carries them is done with
+    /// them, not before (a request in flight still sends it) and not never.
+    #[test]
+    fn a_key_is_wiped_when_the_last_copy_goes() {
+        let dir = std::env::temp_dir().join(format!("askr-egress-wipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("k");
+        std::fs::write(&file, "sk-wipe-test-0123456789\n").unwrap();
+        let route = Route {
+            name: "x".into(),
+            target: "https://example.com".parse().unwrap(),
+            header: HeaderName::from_static("authorization"),
+            value: "Bearer {secret}".into(),
+            secret_file: file.clone(),
+            timeout: Duration::from_secs(1),
+            paths: Vec::new(),
+            methods: Vec::new(),
+            rate: None,
+        };
+        let wiped = || WIPED.with(|w| w.get());
+        let key = read_key(&route).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let in_flight = key.header.clone();
+        let before = wiped();
+        drop(key); // a rotation lets the old key go
+        assert_eq!(wiped(), before, "wiped while a request still held it");
+        assert_eq!(in_flight, "Bearer sk-wipe-test-0123456789");
+        drop(in_flight);
+        assert_eq!(wiped(), before + 1, "never wiped");
     }
 
     #[test]
