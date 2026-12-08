@@ -3,7 +3,27 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.12.0 — 2026-12-08
+
+What an outside review of 1.11.0 found, fixed, and a sandbox that reaches the network and
+can be learned from the application.
+
+New:
+- `sandbox_connect` for the PHP workers, queue workers, scheduler and sidecars: TCP
+  connections only to the listed ports (Linux 6.7+).
+- `--sandbox-learn` and `askr sandbox-report`: run the application under watch in
+  staging, and get the `sandbox_write`, `sandbox_connect` and `sandbox_hide` it needs as a
+  starting point.
+
+Fixed from the review:
+- The output guard now covers a URL's password and every site's `.env`.
+- The egress proxy now keeps the route's key from coming back to PHP in an answer, runs
+  under seccomp, and wipes its copies of a key.
+- The sandbox's seccomp filter now blocks `pidfd_getfd`.
+
+Each fix has a test that fails without it. The tests were run on macOS, and on Linux
+with and without Docker's seccomp profile. New keys do nothing until set. What the fixes
+change is in [docs/UPGRADING.md](docs/UPGRADING.md#to-1120).
 
 ### Added
 

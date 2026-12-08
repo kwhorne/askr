@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.11.0; ARCH=$(uname -m)
+VER=v1.12.0; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.11.0     # or :1.11 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.12.0     # or :1.12 to follow patches
 ```
 
-Pin the **exact** version in production and bump it deliberately. `:1.11` follows
+Pin the **exact** version in production and bump it deliberately. `:1.12` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.11.0-full`) are the same server built with the optional features
+The `-full` tags (`1.12.0-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,32 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.12.0
+
+**Nothing to change.** `sandbox_connect`, `app_ports` and `sandbox_learn` do nothing until
+you set them. Worth adopting, on Linux: run a staging day with `--sandbox-learn`, read
+what `askr sandbox-report` suggests, and set `sandbox_write`, `sandbox_connect` and
+`sandbox_hide` from it (see [Sandbox](SANDBOX.md#learn-what-the-application-needs)).
+With `sandbox_connect` and a `[server.app]`, the application takes its ports from
+`app_ports` (`19200-19263` unless set), so nothing else should listen there.
+
+What you may notice:
+
+- **A URL's password is a secret to the output guard.** With `output_guard` on, a
+  response that contains the password from `DATABASE_URL`, `REDIS_URL` or another
+  `*_URL`, `*_URI` or `*_DSN` variable is withheld, as one with `DB_PASSWORD` already
+  was. A debug page that prints such a URL stops working.
+- **The egress proxy withholds an answer that carries the route's key.** If the key is in
+  a header, PHP gets a `502`. If it is in the body, the answer stops before the key. An
+  API that echoes the request (a test endpoint) shows this; the log says
+  `the API's answer carried the route's key`.
+- **The egress proxy refuses a compressed answer.** It asks for `Accept-Encoding:
+  identity` so the answer can be searched. An API that compresses anyway gets PHP a
+  `502`, and the log says `the API compressed its answer though asked not to`.
+- **`pidfd_getfd` returns `EPERM` in sandboxed workers**, as `ptrace` already did.
+- **Building from source needs Rust 1.88.** The release tarballs and images are
+  unaffected.
 
 ### To 1.11.0
 
