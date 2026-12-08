@@ -76,6 +76,11 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   the listening socket with the release they had, and nothing to stop them. On Linux
   every process the master forks now gets `SIGTERM` when it dies and drains; elsewhere
   web workers notice within a second.
+- **A stop could restart the application Askr runs.** The stop signal reaches a
+  `[server.app]` / `[site.app]` server at once; one that exited at once could be reaped
+  before the master knew it was stopping, and was taken for a crash: logged as an error,
+  counted as a restart, and — after 30 s of life, so in practice always — started again
+  in the middle of the stop.
 
 ### Security
 

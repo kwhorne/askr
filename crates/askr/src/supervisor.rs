@@ -652,6 +652,12 @@ pub(crate) fn supervise(
                 .any(|c| c.load(Ordering::SeqCst) == pid)
             {
                 // Not a web worker or sidecar: one of a managed application's processes.
+                // The stop handler signals them at once; the manager must know it is
+                // stopping before it hears of one that exited, or it takes the exit for
+                // a crash and starts the server again.
+                if SHUTDOWN.load(Ordering::SeqCst) && !apps.stopping() {
+                    apps.shutdown();
+                }
                 apps.reaped(pid, status);
                 continue;
             }
