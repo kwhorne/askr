@@ -31,6 +31,7 @@ requests against it, eliminating per-request framework bootstrap.
 | [Hardening / sandbox](SANDBOX.md) | seccomp no-exec + Landlock filesystem sandbox (`--sandbox`, Linux), and Landlock for applications Askr runs. |
 | [Output guard](OUTPUT-GUARD.md) | Withhold any response that carries an application secret or the planted canary (`output_guard`). |
 | [Egress proxy](EGRESS.md) | Keep API keys out of PHP: the application calls Askr on loopback, and Askr adds the key on the way out (`[[egress.route]]`). |
+| [Security compared](SECURITY-COMPARISON.md) | What Askr does to contain a compromised application beside FrankenPHP, RoadRunner, Swoole and nginx + PHP-FPM, from their own docs and source, with what Askr lacks. |
 | [Docker](DOCKER.md) | Official multi-arch GHCR image — one container replaces app+nginx+redis+queue+cron. |
 | [Benchmarks](BENCHMARKS.md) | Reproducible comparison vs FrankenPHP, PHP-FPM+nginx and RoadRunner — and the PHP-vs-I/O split that shaped the roadmap. |
 | [io_uring core (plan)](IO-URING.md) | Design notes for a Linux io_uring I/O core. **Deprioritised** — benchmarks show PHP is ~99.5% of request time, so I/O isn't the bottleneck. |
