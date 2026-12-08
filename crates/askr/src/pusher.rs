@@ -275,6 +275,10 @@ struct Item {
     except: Option<String>,
     /// For a member event, the presence table's version of the change it reports.
     version: Option<u64>,
+    /// For a member event, the instance that announced it.
+    node: Option<u64>,
+    /// For a member event, the `user_id` it is about.
+    user: Option<String>,
 }
 
 /// A per-worker registry of live WebSocket connections. The broadcast-ring tailer
@@ -407,6 +411,8 @@ impl PusherHub {
                 app,
                 except,
                 version,
+                node,
+                user,
             },
         ) = build_event_frame(channel, payload);
         let item = Item {
@@ -415,6 +421,8 @@ impl PusherHub {
             app,
             except,
             version,
+            node,
+            user,
         };
         let mut h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ids) = h.index.get(&item.app).and_then(|c| c.get(channel)) else {
@@ -478,27 +486,36 @@ fn socket_id() -> (crate::presence::Sock, String) {
 /// Tell a presence channel's other subscribers, in every worker, that a member came or
 /// went: an internal event on the broadcast ring, marked with its app and the socket to
 /// leave out, like a trigger's.
+/// Put a member event on the ring. `false` when it could not be.
 fn announce(
     app: Option<&str>,
     channel: &str,
     event: &str,
-    data: &str,
+    (user, data): (&str, &str),
     except: Option<&str>,
     version: u64,
-) {
+) -> bool {
     let inner = serde_json::json!({
         "event": event,
         "data": data,
-        ORIGIN: {"app": app, "except": except, "v": version},
+        ORIGIN: {
+            "app": app,
+            "except": except,
+            "v": version,
+            "node": crate::presence::node(),
+            "user": user,
+        },
     })
     .to_string();
-    if !crate::broadcast::publish(channel.as_bytes(), inner.as_bytes()) {
+    let ok = crate::broadcast::publish(channel.as_bytes(), inner.as_bytes());
+    if !ok {
         tracing::warn!(
             channel,
             event,
             "presence: could not announce on the broadcast ring"
         );
     }
+    ok
 }
 
 /// `member_removed` for each user who left a channel for good.
@@ -513,7 +530,7 @@ fn announce_departed(
             app.as_deref(),
             channel,
             "pusher_internal:member_removed",
-            &data,
+            (id, &data),
             None,
             *version,
         );
@@ -531,11 +548,22 @@ pub fn sweep_presence(apps: &[PusherApp]) {
         members = departed.0.len(),
         "presence: removed the members of a worker that exited"
     );
-    announce_departed(&departed, |tag| {
-        apps.iter()
-            .find(|a| crate::presence::app_tag(Some(&a.id)) == tag)
-            .map(|a| a.id.clone())
-    });
+    let apps: Vec<String> = apps.iter().map(|a| a.id.clone()).collect();
+    // On a thread of its own: a publish can open a connection to the SQL backend, kept
+    // per thread, and the master's main thread forks workers that must not inherit one.
+    let announced = std::thread::Builder::new()
+        .name("askr-presence".into())
+        .spawn(move || {
+            announce_departed(&departed, |tag| {
+                apps.iter()
+                    .find(|a| crate::presence::app_tag(Some(a)) == tag)
+                    .cloned()
+            })
+        })
+        .map(|t| t.join());
+    if let Err(e) = announced {
+        tracing::warn!(error = %e, "presence: could not announce the members that left");
+    }
 }
 
 /// Ends a connection's presence: every channel it was in, announced to the rest. Runs
@@ -572,13 +600,15 @@ fn build_event_frame(channel: &str, payload: &[u8]) -> (Bytes, Origin) {
                     .and_then(|x| x.as_str())
                     .map(String::from)
             };
-            let version = origin.and_then(|o| o.get("v")).and_then(|v| v.as_u64());
+            let number = |name: &str| origin.and_then(|o| o.get(name)).and_then(|v| v.as_u64());
             return (
                 Bytes::from(out.to_string()),
                 Origin {
                     app: field("app"),
                     except: field("except"),
-                    version,
+                    version: number("v"),
+                    node: number("node"),
+                    user: field("user"),
                 },
             );
         }
@@ -600,6 +630,10 @@ struct Origin {
     except: Option<String>,
     /// A member event's presence-table version.
     version: Option<u64>,
+    /// A member event's instance.
+    node: Option<u64>,
+    /// A member event's `user_id`.
+    user: Option<String>,
 }
 
 /// What the SSE endpoint (`/askr/events`) may send for a broadcast-ring payload.
@@ -694,12 +728,9 @@ pub async fn serve(
                     subs.lock().map(|s| s.contains(i.channel.as_str())).unwrap_or(false)
                 });
                 match item {
-                    // A member event its snapshot already holds: the member was listed
-                    // there, and announcing them again would say they just arrived.
-                    Some(item)
-                        if item.version.is_some_and(|v| {
-                            seen.borrow().get(&item.channel).is_some_and(|s| v <= *s)
-                        }) => {}
+                    // A member event its snapshot already holds, one older than what it
+                    // already told of that member, or another instance's.
+                    Some(item) if stale_member_event(&item, &seen) => {}
                     Some(item)
                         if subscribed
                             && item.app == app
@@ -752,8 +783,42 @@ struct Me<'a> {
     id: &'a str,
     /// Its `[[pusher.app]]`, if apps are configured.
     app: Option<&'a str>,
-    /// Per presence channel, the table version its snapshot was taken at.
-    seen: &'a std::cell::RefCell<std::collections::HashMap<String, u64>>,
+    /// Per presence channel, what this connection knows of its members.
+    seen: &'a Seen,
+}
+
+/// Per presence channel: the table version its snapshot was taken at, and for each
+/// member the version of the last event about them that it sent.
+type Seen = std::cell::RefCell<HashMap<String, (u64, HashMap<String, u64>)>>;
+
+/// A member event this connection must not send: another instance's (its members are
+/// its own), one its snapshot already holds (announcing a member listed there would say
+/// they just arrived), or one older than the last it sent about the member — events
+/// from two workers can reach the ring in the other order than their changes, and a
+/// `member_removed` that arrives after the `member_added` that followed it would drop a
+/// user who is there. Remembers the ones it lets through.
+fn stale_member_event(item: &Item, seen: &Seen) -> bool {
+    let Some(v) = item.version else {
+        return false;
+    };
+    if item.node.is_some_and(|n| n != crate::presence::node()) {
+        return true;
+    }
+    let mut seen = seen.borrow_mut();
+    let Some((snapshot, users)) = seen.get_mut(&item.channel) else {
+        return false;
+    };
+    if v <= *snapshot {
+        return true;
+    }
+    let Some(user) = &item.user else {
+        return false;
+    };
+    if users.get(user).is_some_and(|last| v <= *last) {
+        return true;
+    }
+    users.insert(user.clone(), v);
+    false
 }
 
 /// Parse a client message and update subscriptions. Returns an optional reply.
@@ -836,7 +901,7 @@ fn handle_client_message(
                             me.app,
                             channel,
                             "pusher_internal:member_removed",
-                            &data,
+                            (&id, &data),
                             None,
                             version,
                         );
@@ -873,19 +938,26 @@ fn presence_join(
     let tag = crate::presence::app_tag(me.app);
     match crate::presence::join(tag, channel, me.sock, &member) {
         Ok(joined) => {
-            if joined.first {
-                announce(
+            // A member the others can't be told of is not one: out again, and refused.
+            if joined.first
+                && !announce(
                     me.app,
                     channel,
                     "pusher_internal:member_added",
-                    &member.added_data(),
+                    (&member.id, &member.added_data()),
                     Some(me.id),
                     joined.version,
-                );
+                )
+            {
+                crate::presence::leave(tag, channel, me.sock);
+                if fresh {
+                    subs.remove(channel);
+                }
+                return Err("the member could not be announced (user_info too large?)".into());
             }
             me.seen
                 .borrow_mut()
-                .insert(channel.to_string(), joined.version);
+                .insert(channel.to_string(), (joined.version, HashMap::new()));
             Ok(joined.presence)
         }
         Err(e) => {
@@ -1304,6 +1376,8 @@ mod tests {
                 app: Some("shop".into()),
                 except: Some("1.2".into()),
                 version: Some(7),
+                node: None,
+                user: None,
             }
         );
 
@@ -1406,5 +1480,63 @@ mod tests {
         drop(reg);
         assert_eq!(hub.open(), 0);
         assert!(hub.inner.lock().unwrap().index.is_empty());
+    }
+
+    fn member_item(channel: &str, version: u64, node: u64, user: &str) -> Item {
+        Item {
+            channel: channel.into(),
+            frame: Bytes::new(),
+            app: None,
+            except: None,
+            version: Some(version),
+            node: Some(node),
+            user: Some(user.into()),
+        }
+    }
+
+    /// Member events of this instance are sent once each, newest last: not those the
+    /// snapshot holds, not one that arrives after a newer one about the same user, and
+    /// never another instance's.
+    #[test]
+    fn member_events_are_sent_in_their_order_and_only_this_instances() {
+        crate::presence::init();
+        let here = crate::presence::node();
+        assert_ne!(here, 0);
+        let seen: Seen = Default::default();
+        seen.borrow_mut()
+            .insert("presence-room".into(), (10, HashMap::new()));
+        // Held by the snapshot.
+        assert!(stale_member_event(
+            &member_item("presence-room", 9, here, "u"),
+            &seen
+        ));
+        // Ada leaves (11) and is back (12) from another worker, and 12 arrives first:
+        // 11 is passed by, so Ada stays listed.
+        assert!(!stale_member_event(
+            &member_item("presence-room", 12, here, "ada"),
+            &seen
+        ));
+        assert!(stale_member_event(
+            &member_item("presence-room", 11, here, "ada"),
+            &seen
+        ));
+        // Another user's older event is theirs to have.
+        assert!(!stale_member_event(
+            &member_item("presence-room", 11, here, "bo"),
+            &seen
+        ));
+        // Another instance's: its members are its own.
+        assert!(stale_member_event(
+            &member_item("presence-room", 13, here ^ 1, "cy"),
+            &seen
+        ));
+        // Not a member event at all.
+        let plain = Item {
+            version: None,
+            node: None,
+            user: None,
+            ..member_item("presence-room", 0, 0, "")
+        };
+        assert!(!stale_member_event(&plain, &seen));
     }
 }

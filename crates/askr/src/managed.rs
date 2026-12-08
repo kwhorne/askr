@@ -68,6 +68,8 @@ const SWAP_GRACE: Duration = Duration::from_secs(1);
 /// A process that ran this long before dying was healthy; its restart delay starts over.
 const HEALTHY_AFTER: Duration = Duration::from_secs(30);
 const DELAY_MAX: Duration = Duration::from_secs(30);
+/// How long after SIGKILL what is left of a process group is waited for.
+const KILLED_GRACE: Duration = Duration::from_secs(5);
 
 /// One application Askr runs, resolved from the config.
 #[derive(Debug, Clone)]
@@ -104,6 +106,9 @@ pub struct App {
 struct Shared {
     ports: [AtomicU32; MAX_APPS],
     swaps: AtomicU64,
+    /// Responses each application has given the workers: a server that answers them
+    /// is busy, not hung, whatever its `/up` does.
+    answers: [AtomicU64; MAX_APPS],
 }
 static SHARED: AtomicPtr<Shared> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -151,6 +156,32 @@ pub fn swaps() -> u64 {
     shared().map_or(0, |s| s.swaps.load(Ordering::Acquire))
 }
 
+/// A worker had a response from the application in `slot`.
+pub fn note_answer(slot: usize) {
+    if let Some(s) = shared().filter(|_| slot < MAX_APPS) {
+        s.answers[slot].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn answers(slot: usize) -> u64 {
+    match shared() {
+        Some(s) if slot < MAX_APPS => s.answers[slot].load(Ordering::Relaxed),
+        _ => 0,
+    }
+}
+
+/// Signal a process Askr started and every process it started in turn: each runs in a
+/// process group of its own (`spawn`), whose id is its pid. Async-signal-safe.
+fn signal_group(pid: i32, sig: libc::c_int) {
+    unsafe { libc::kill(-pid, sig) };
+}
+
+/// Is any process left in the group `pid` led? It outlives its leader while a process
+/// the leader started still runs; its id is not reused until then.
+fn group_alive(pid: i32) -> bool {
+    unsafe { libc::kill(-pid, 0) == 0 }
+}
+
 fn publish(slot: usize, port: u16) {
     if let Some(s) = shared().filter(|_| slot < MAX_APPS) {
         s.ports[slot].store(u32::from(port), Ordering::Release);
@@ -186,13 +217,13 @@ fn untrack(pid: i32) {
     }
 }
 
-/// Signal every process Askr started for an application. Async-signal-safe: the
-/// shutdown handler calls it.
+/// Signal every process Askr started for an application, and the processes those
+/// started. Async-signal-safe: the shutdown handler calls it.
 pub fn signal_all(sig: libc::c_int) {
     for p in PIDS.iter() {
         let pid = p.load(Ordering::SeqCst);
         if pid > 0 {
-            unsafe { libc::kill(pid, sig) };
+            signal_group(pid, sig);
         }
     }
 }
@@ -292,6 +323,8 @@ struct Check {
     port: u16,
     result: Arc<AtomicU8>,
     deadline: Instant,
+    /// The workers' count of the application's responses when the check began.
+    answers: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,6 +354,10 @@ struct Draining {
     pid: i32,
     term_at: Option<Instant>,
     kill_at: Instant,
+    /// The process Askr started has exited and been reaped; what it started has not.
+    leader_gone: bool,
+    /// When its group was sent SIGKILL.
+    killed_at: Option<Instant>,
 }
 
 struct Running {
@@ -345,6 +382,9 @@ struct Running {
     unanswered: u32,
     /// The rollout under way replaces a server that stopped answering.
     replacing: bool,
+    /// The serving server stopped answering while a deploy was under way; if that
+    /// deploy fails, the server is replaced with its own build at once.
+    hung: bool,
     hangs: u64,
 }
 
@@ -357,6 +397,13 @@ pub struct Manager {
 
 impl Manager {
     pub fn new(apps: Vec<App>) -> Manager {
+        // A process an application's process started, left behind when that one exits,
+        // becomes the master's child rather than init's (Linux): the master reaps it,
+        // so it is gone from its group once it stops, whatever runs as pid 1.
+        #[cfg(target_os = "linux")]
+        if !apps.is_empty() {
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+        }
         let kernel_abi = crate::sandbox::kernel_abi();
         let apps = apps
             .into_iter()
@@ -388,6 +435,7 @@ impl Manager {
                     next_check: Instant::now(),
                     unanswered: 0,
                     replacing: false,
+                    hung: false,
                     hangs: 0,
                 }
             })
@@ -399,6 +447,9 @@ impl Manager {
     }
 
     pub fn boot(&mut self) {
+        // A reload asked for before the first start: that start takes the newest build
+        // anyway, and must not be followed by a second one that runs `release` again.
+        DEPLOY.store(0, Ordering::SeqCst);
         for r in &mut self.apps {
             if let Some(e) = &r.sandbox {
                 match (
@@ -424,9 +475,11 @@ impl Manager {
         self.stopping
     }
 
-    /// Every process Askr started for an application has exited.
+    /// Every process Askr started for an application has exited, and every process
+    /// those started.
     pub fn idle(&self) -> bool {
         PIDS.iter().all(|p| p.load(Ordering::SeqCst) == 0)
+            && self.apps.iter().all(|r| r.draining.is_empty())
     }
 
     /// A child the master reaped that is not a web worker. Returns whether it was ours.
@@ -621,6 +674,15 @@ impl Running {
     /// build keeps serving. With none, try again after a growing delay.
     fn fail(&mut self, msg: String) {
         self.rollout = None;
+        if self.live.is_some() && std::mem::take(&mut self.hung) {
+            tracing::error!(app = %self.app.name, error = %msg,
+                "deploy failed, and the serving server stopped answering /up while it ran; \
+                 starting its own build beside it");
+            self.last_error = Some(msg);
+            self.replacing = true;
+            self.begin(Why::Crash);
+            return;
+        }
         if self.live.is_some() && std::mem::take(&mut self.replacing) {
             tracing::error!(app = %self.app.name, error = %msg,
                 "the replacement for a server that stopped answering did not come up — \
@@ -669,12 +731,15 @@ impl Running {
                 pid: old.pid,
                 term_at: Some(now + SWAP_GRACE),
                 kill_at: now + SWAP_GRACE + self.app.drain,
+                leader_gone: false,
+                killed_at: None,
             });
         }
         self.live_dir = Some(dir);
         self.rollout = None;
         self.last_error = None;
         self.replacing = false;
+        self.hung = false;
         self.cancel_check();
         self.unanswered = 0;
         self.next_check = now + self.app.health.map_or(Duration::ZERO, |h| h.interval);
@@ -688,6 +753,8 @@ impl Running {
                         pid: w.pid,
                         term_at: Some(now),
                         kill_at: now + self.app.drain,
+                        leader_gone: false,
+                        killed_at: None,
                     });
                     w.pid = 0;
                 }
@@ -698,10 +765,32 @@ impl Running {
         self.deploy_again();
     }
 
+    /// One of this application's processes exited. What it started may still run — a
+    /// worker it forked, a `schedule:run` — holding on to the old build and its port:
+    /// it is told to stop, and killed after `drain` if it does not.
     fn reaped(&mut self, pid: i32, status: libc::c_int, stopping: bool) -> bool {
+        let ours = self.reaped_leader(pid, status, stopping);
+        if ours && !self.draining.iter().any(|d| d.pid == pid) && group_alive(pid) {
+            signal_group(pid, libc::SIGTERM);
+            self.draining.push(Draining {
+                pid,
+                term_at: None,
+                kill_at: Instant::now() + self.app.drain,
+                leader_gone: true,
+                killed_at: None,
+            });
+        }
+        ours
+    }
+
+    fn reaped_leader(&mut self, pid: i32, status: libc::c_int, stopping: bool) -> bool {
         let now = Instant::now();
         if let Some(i) = self.draining.iter().position(|d| d.pid == pid) {
-            self.draining.swap_remove(i);
+            if group_alive(pid) {
+                self.draining[i].leader_gone = true;
+            } else {
+                self.draining.swap_remove(i);
+            }
             return true;
         }
         if let Some(r) = &self.rollout {
@@ -786,15 +875,34 @@ impl Running {
 
     fn tick(&mut self, stopping: bool) {
         let now = Instant::now();
+        // What the leader started, once nothing of it is left, is done with. So is what
+        // is left seconds after SIGKILL: zombies whose parent does not reap them (a
+        // container whose pid 1 doesn't), which a stop must not wait for forever.
+        let name = &self.app.name;
+        self.draining.retain(|d| {
+            if !d.leader_gone || !group_alive(d.pid) {
+                return !d.leader_gone;
+            }
+            let stuck = d
+                .killed_at
+                .is_some_and(|k| now.duration_since(k) >= KILLED_GRACE);
+            if stuck {
+                tracing::warn!(app = %name, group = d.pid,
+                    "processes left in the group after SIGKILL (zombies nobody reaps?); \
+                     no longer waiting for them");
+            }
+            !stuck
+        });
         for d in &mut self.draining {
             if d.term_at.is_some_and(|t| now >= t) {
                 d.term_at = None;
-                unsafe { libc::kill(d.pid, libc::SIGTERM) };
+                signal_group(d.pid, libc::SIGTERM);
             }
             if now >= d.kill_at {
                 tracing::warn!(app = %self.app.name, pid = d.pid,
                     "still running after drain; killing");
-                unsafe { libc::kill(d.pid, libc::SIGKILL) };
+                signal_group(d.pid, libc::SIGKILL);
+                d.killed_at = Some(now);
                 // Reaped later; don't kill again every pass.
                 d.kill_at = now + Duration::from_secs(3600);
             }
@@ -824,6 +932,8 @@ impl Running {
                     pid,
                     term_at: Some(now),
                     kill_at: now + Duration::from_secs(5),
+                    leader_gone: false,
+                    killed_at: None,
                 });
                 let msg = format!(
                     "did not answer /up within {}s",
@@ -875,11 +985,6 @@ impl Running {
             self.unanswered = 0;
             return;
         };
-        if self.rollout.is_some() {
-            // A new server is on its way already; it replaces this one either way.
-            self.cancel_check();
-            return;
-        }
         let (pid, port) = (web.pid, web.port);
         if let Some(c) = &self.check {
             let answered = match c.result.load(Ordering::SeqCst) {
@@ -889,9 +994,17 @@ impl Running {
                 _ => return,
             };
             let stale = c.port != port;
+            // Silent to `/up`, but it answered the workers meanwhile: busy, not hung.
+            // Replacing it now would start a second server at the worst moment.
+            let busy = !answered && answers(self.app.slot) != c.answers;
             self.cancel_check();
             if stale {
                 // Asked of a server that no longer serves.
+            } else if busy {
+                tracing::warn!(app = %self.app.name, pid, port,
+                    timeout_secs = h.timeout.as_secs(),
+                    "/up did not answer, but the server is answering requests: busy, not hung");
+                self.unanswered = 0;
             } else if answered {
                 if self.unanswered > 0 {
                     tracing::info!(app = %self.app.name, pid, port, "/up answers again");
@@ -902,7 +1015,19 @@ impl Running {
                 tracing::warn!(app = %self.app.name, pid, port, unanswered = self.unanswered,
                     of = h.failures, timeout_secs = h.timeout.as_secs(),
                     "/up did not answer");
-                if self.unanswered >= h.failures {
+                if self.unanswered >= h.failures && self.rollout.is_some() {
+                    // A deploy is under way and will replace it; should the deploy fail,
+                    // `fail` replaces it with its own build. Not a replacement's: that
+                    // one failing leaves the old server to be checked again.
+                    self.unanswered = 0;
+                    if !self.replacing && !self.hung {
+                        self.hung = true;
+                        self.hangs += 1;
+                        tracing::error!(app = %self.app.name, pid, port,
+                            "application server stopped answering /up during a deploy; \
+                             it is replaced when the deploy ends");
+                    }
+                } else if self.unanswered >= h.failures {
                     self.unanswered = 0;
                     self.hangs += 1;
                     let msg = format!(
@@ -922,11 +1047,13 @@ impl Running {
         if now >= self.next_check {
             self.next_check = now + h.interval;
             let result = Arc::new(AtomicU8::new(ASKING));
+            let answers = answers(self.app.slot);
             if spawn_check(port, self.app.probe_host.clone(), result.clone(), h.timeout) {
                 self.check = Some(Check {
                     port,
                     result,
                     deadline: now + h.timeout,
+                    answers,
                 });
             }
         }
@@ -962,11 +1089,13 @@ impl Running {
         publish(self.app.slot, 0);
         self.live = None;
         for pid in pids {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+            signal_group(pid, libc::SIGTERM);
             self.draining.push(Draining {
                 pid,
                 term_at: None,
                 kill_at,
+                leader_gone: false,
+                killed_at: None,
             });
         }
         for d in &mut self.draining {
@@ -1016,6 +1145,11 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
         let master = unsafe { libc::getpid() };
         unsafe {
             c.pre_exec(move || {
+                // The master's handlers, copied by the fork, would run here until exec
+                // if the death signal came first: back to the defaults before it can.
+                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 // The master died before that took hold: nothing would ever stop it.
                 if libc::getppid() != master {

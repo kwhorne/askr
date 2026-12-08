@@ -504,7 +504,11 @@ keeps track of who is in each channel, across every worker:
   and `member_removed` (`leaving`) when their last one leaves: unsubscribes, closes the
   tab or loses the connection. A user with three tabs open is one member.
 - A worker that is killed or crashes can't say goodbye for its connections. The master
-  removes their members within a few seconds and announces them as gone.
+  (the template, under `--cow`) removes their members within a few seconds and announces
+  them as gone.
+- Member events from different workers can reach the ring out of order; each connection
+  sends the newest it has for a member and passes older ones by, so a user who left and
+  came back is listed, not dropped.
 - Each `[[pusher.app]]` has its own members, as it has its own channels.
 - A reload closes the WebSockets on the workers it rolls, and Echo reconnects at once.
   Their users are announced as leaving and then joining again, as when Reverb restarts.
@@ -512,10 +516,13 @@ keeps track of who is in each channel, across every worker:
 `user_id` is sent as a string, as Pusher does: `1` arrives as `"1"`. Pusher's limits
 apply: `user_id` up to 128 bytes, `user_info` up to 1 KB, and 100 members per channel.
 A subscription over any of them gets a `subscription_error`, and so does one without a
-`user_id`. One instance holds up to 4,096 presence subscriptions in all. The members are
-those connected to this Askr: with the SQL broadcast backend spanning several machines,
-each lists only its own. The HTTP API's channel queries (`GET /apps/{id}/channels/…`)
-are not served.
+`user_id`. One instance holds up to 4,096 presence subscriptions in all, and one user up
+to 64 in an app (every channel and tab together), so that one signed-in user opening
+sockets can't take them all. The members are those connected to this Askr: with the SQL
+broadcast backend spanning several machines, each lists only its own, and its member
+events reach only its own subscribers. Give each site its own `[[pusher.app]]`: with only
+`[pusher] secret`, every site shares one secret and one member list. The HTTP API's
+channel queries (`GET /apps/{id}/channels/…`) are not served.
 
 Verified with `pusher-js` 8.6: the member list, `me`, `member_added`, and
 `member_removed` when the other client disconnects.

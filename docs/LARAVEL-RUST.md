@@ -135,14 +135,27 @@ nothing; it is checked again and replaced at the next run of failures. `apps[].h
 counts replacements, and the log says when `/up` went quiet and when it answered again.
 
 Only silence counts. Any answer is the server speaking, a `500` included. Laravel's `/up`
-answers 500 when, say, the database is down, and a new process would not fix that. With the
-defaults a hung server is replaced after about 30 seconds. Set `health_interval` and
-`health_failures` lower to replace it sooner, but not so low that a server busy under load
-is taken for a hung one. Queue workers and the scheduler have no `/up`, so Askr restarts
-them when they exit but can't tell when one hangs.
+answers 500 when, say, the database is down, and a new process would not fix that. Nor does
+a server that answers the requests Askr sends it while its `/up` is slow: it is busy, not
+hung, and starting a second one at that moment would only add load. Askr logs it ("busy,
+not hung") and does not count it. With the defaults a hung server is replaced after about
+30 seconds; set `health_interval` and `health_failures` lower to replace it sooner. A
+server that hangs while a deploy runs its `release` commands is noticed then: the deploy
+replaces it, and if the deploy fails, the same build is started beside it at once. Queue
+workers and the scheduler have no `/up`, so Askr restarts them when they exit but can't
+tell when one hangs.
 
-**When Askr stops**, every process of the application gets SIGTERM and has `drain` seconds.
-On Linux the processes also get SIGTERM if Askr itself is killed.
+**What a process starts stops with it.** Each process Askr starts leads a process group of
+its own, and every signal Askr sends it — the SIGTERM of a deploy, a replacement or a stop,
+and the SIGKILL after `drain` — goes to the whole group: a worker the server forked, the
+`schedule:run` the scheduler started. One that outlives its leader (the leader crashed, or
+left it running) is told to stop and killed after `drain`, so nothing keeps running the old
+build or holding its port. A process that leaves the group on purpose (`setsid`, a daemon)
+is its own.
+
+**When Askr stops**, every process of the application gets SIGTERM and has `drain` seconds,
+and Askr waits for all of them. On Linux the processes Askr started also get SIGTERM if
+Askr itself is killed; what those started gets it only if they pass it on.
 
 **Output.** The application's stdout and stderr go where Askr's go (the journal, under
 systemd). Each process runs in its own process group, so Ctrl+C in a terminal reaches Askr,
