@@ -5092,6 +5092,8 @@ srv = ThreadingHTTPServer((os.environ["SERVER_HOST"], int(os.environ["SERVER_POR
 note(f"serve {version} {pid} start")
 def stop(*_):
     note(f"serve {version} {pid} stop")
+    if os.path.exists(os.path.join(base, "quick-stop")):
+        os._exit(0)
     threading.Thread(target=srv.shutdown).start()
 signal.signal(signal.SIGTERM, stop)
 srv.serve_forever()
@@ -5248,11 +5250,14 @@ listen = "127.0.0.1:{ADMIN}"
     let seen = load.join().unwrap();
     assert!(
         seen.iter().all(|(st, _)| *st == 200),
-        "a request failed during the swap: {:?}",
+        "a request failed during the swap ({} of {}): {:?}\n{}",
+        seen.iter().filter(|(st, _)| *st != 200).count(),
+        seen.len(),
         seen.iter()
             .filter(|(st, _)| *st != 200)
             .take(5)
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
+        s.log_contents()
     );
     assert!(
         seen.iter().any(|(_, b)| b == "version=1"),
@@ -5332,6 +5337,51 @@ listen = "127.0.0.1:{ADMIN}"
         Duration::from_secs(5),
         || pids.iter().all(|p| !alive(*p)),
     );
+}
+
+/// A stop is not a crash. Askr's stop handler signals the application at once; one that
+/// exits at once used to be reaped before the master knew it was stopping, taken for a
+/// server that died, logged as an error and, after 30 s of life, started again.
+#[test]
+fn a_stop_is_not_taken_for_a_crash_of_the_application() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    for _ in 0..3 {
+        let dir = unique_dir("app-stop");
+        let app = dir.join("app");
+        let log = dir.join("fake.log");
+        fake_release(&app, "1", &["quick-stop"]);
+        point_current(&app, "1");
+        let mut s = Server::start_in(
+            dir.clone(),
+            &[],
+            &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+env = { FAKE_LOG = "{LOG}" }
+"#
+            .replace("{LOG}", log.to_str().unwrap()),
+        );
+        assert!(get(s.port, "/").body.starts_with("version=1"));
+        let mut askr = s.child.take().unwrap();
+        unsafe { libc::kill(askr.id() as i32, libc::SIGTERM) };
+        let _ = askr.wait();
+        let out = s.log_contents();
+        assert!(!out.contains("died"), "{out}");
+        assert_eq!(
+            fake_log(&log).matches(" start").count(),
+            1,
+            "{}",
+            fake_log(&log)
+        );
+    }
 }
 
 /// `POST /api/reload?app=NAME` deploys that application and nothing else: the other
