@@ -4163,6 +4163,10 @@ fn the_egress_proxy_adds_a_key_php_cannot_read() {
         &[(
             "index.php",
             "<?php if (isset($_GET['pid'])) { echo getmypid(); exit; } \
+             if (isset($_GET['link'])) { @mkdir(__DIR__ . '/a'); @mkdir(__DIR__ . '/b'); \
+             $t = __DIR__ . '/a/f' . getmypid(); touch($t); \
+             $ok = @link($t, __DIR__ . '/b/f' . getmypid()); \
+             echo $ok ? 'linked' : 'failed: ' . (error_get_last()['message'] ?? ''); exit; } \
              $f = $_GET['f'] ?? ''; $k = $f === '' ? false : @file_get_contents($f); \
              echo $k === false ? 'unreadable' : 'read';",
         )],
@@ -4316,6 +4320,30 @@ rate = 3
     if cfg!(target_os = "linux") {
         assert_eq!(r.body, "unreadable", "{}", s.log_contents());
     }
+    // Nor from a worker that started while a new key lay beside the old one, written to
+    // be renamed over it: Landlock grants files, not names, and the file beside it used
+    // to be granted — so once renamed, the key was readable.
+    let next = keys.join("openai.key.new");
+    std::fs::write(&next, "sk-egress-test-renamed").unwrap();
+    let before = pid();
+    unsafe { libc::kill(before, libc::SIGKILL) };
+    wait_for(
+        "a worker started beside the new key",
+        Duration::from_secs(10),
+        || {
+            let now = pid();
+            now > 0 && now != before
+        },
+    );
+    std::fs::rename(&next, &key).unwrap();
+    let r = get(s.port, &format!("/?f={}", key.to_str().unwrap()));
+    if cfg!(target_os = "linux") {
+        assert_eq!(r.body, "unreadable", "{}", s.log_contents());
+        // Hiding takes nothing else away: a file still moves between directories PHP
+        // may read (it failed with EXDEV).
+        assert_eq!(get(s.port, "/?link=1").body, "linked");
+    }
+    std::fs::write(&key, "sk-egress-test-third").unwrap();
 
     // A proxy that dies is started again, and the new one reads a rotated key on reload.
     // It is forked from a master that has threads and runtimes by now: on macOS it used

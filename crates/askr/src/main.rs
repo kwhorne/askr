@@ -822,6 +822,39 @@ fn main() -> anyhow::Result<()> {
                      /proc entries; what they need stays readable"
                 );
             }
+            // What the workers hide: `sandbox_hide` and the egress key directories.
+            let mut hidden = r.config.sandbox_hide.clone();
+            hidden.extend(egress::hidden(r.config.egress.as_deref()));
+            if !hidden.is_empty() {
+                let list = |v: &[PathBuf]| {
+                    v.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let holding =
+                    sandbox::reallow_holding_hidden(&hidden, &sandbox::worker_reallow(&r.config));
+                if !holding.is_empty() {
+                    tracing::warn!(
+                        readable = %list(&holding),
+                        "sandbox: these must stay readable for the workers and hold a hidden \
+                         path, so they are granted entry by entry as they are when a worker \
+                         starts: an entry added or replaced there later is not readable \
+                         until the workers restart"
+                    );
+                }
+                let etc = sandbox::hidden_under_etc(&hidden);
+                if !etc.is_empty() {
+                    tracing::warn!(
+                        hidden = %list(&etc),
+                        "sandbox: a hidden path under /etc: the files beside it, and in /etc \
+                         itself, are granted as they are when a worker starts, so one \
+                         replaced later (/etc/resolv.conf by NetworkManager, /etc/hosts) is \
+                         unreadable until the workers restart. Prefer a directory outside \
+                         /etc, e.g. /var/lib/askr/keys"
+                    );
+                }
+            }
             CANARY_ENABLED.store(r.canary_reload, Ordering::SeqCst);
             CANARY_WINDOW.store(r.canary_window, Ordering::SeqCst);
             CANARY_MIN_REQUESTS.store(r.canary_min_requests, Ordering::SeqCst);

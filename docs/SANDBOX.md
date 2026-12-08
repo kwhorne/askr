@@ -83,10 +83,26 @@ Or `--sandbox-hide /home --sandbox-hide /root …`.
   is readable to all of them. Separate applications that must not read each other
   belong in separate Askr instances.
 
-What is hidden is fixed when the worker starts. A directory created later beside a
-hidden one is not readable until the workers roll. A hidden path that doesn't exist yet
-is hidden where it would appear, as long as some directory above it exists: a file
-deleted and written again, or a directory created later, stays unreadable.
+What is hidden is fixed when the worker starts. Landlock grants files, not names: what
+is beside a hidden path, and beside each directory above it, is granted as it is then.
+An entry created later there, or a file replaced by a new one — `/etc/hosts` rewritten,
+`/etc/resolv.conf` by NetworkManager — is not readable until the workers roll. So hide
+directories, not single files, and keep hidden paths out of `/etc`; Askr warns about one
+there. For the same reason a file renamed into a hidden directory stays hidden, and one
+written beside a hidden *file* and renamed over it does not. A hidden path that doesn't
+exist yet is hidden where it would appear, as long as some directory above it exists: a
+file deleted and written again, or a directory created later, stays unreadable.
+
+A path the workers must read that holds a hidden one — an application directory with a
+hidden subdirectory, or `/` above a docroot of `/app` — is granted the same way, around
+what is hidden. Askr logs such paths at startup, other than `/`.
+
+Moving or linking a file from one directory to another (`rename()`, `link()`) works
+between directories the process may read, or, with `sandbox_write`, between write paths.
+It needs Landlock ABI 2 (Linux 5.19); on ABI 1 it fails with `EXDEV`. Nothing moves into
+or out of what is hidden, and a file directly in a directory above a hidden path (`/tmp`
+when `/tmp/keys` is hidden) can't be moved to another directory, though it can be read,
+written and renamed where it is.
 
 ## Fail closed: `--sandbox-required`
 
@@ -102,6 +118,11 @@ askr serve … --sandbox-write /var/www/app/storage --sandbox-write /tmp --sandb
 
 A worker that cannot fully harden then exits (status 78) instead of serving, and the
 supervisor's crash-loop guard turns a fleet-wide failure into one clear "giving up".
+Before Landlock ABI 3 (Linux 6.2; Debian 12 has 6.1) the kernel can't refuse truncating
+a file outside the write paths: PHP can still empty a file it may not write, though not
+write one. The workers log a warning and serve, `sandbox_required` or not, since no file
+can be written into the docroot. An [application Askr runs](#applications-askr-runs) with
+`sandbox_required` is not started on such a kernel.
 
 **It requires `--sandbox-write`**, and refuses to start without it. Seccomp alone blocks
 `execve`, which is not how a webshell runs here: Askr *interprets* PHP in-process, so a
@@ -176,8 +197,10 @@ sandbox_required = true                   # don't start it unless all of that is
   seccomp filter here, unlike the web workers — the application starts processes of its
   own by design.
 
-Without `sandbox_required`, a kernel that can't enforce all of it logs a warning and runs
-the application with what it can enforce. With it, the application is not started, and
+Without `sandbox_required`, a kernel that can't enforce all of it — Landlock before ABI 3
+(Linux 6.2) can't refuse truncating a file outside `sandbox_write`, before ABI 4 (6.7) it
+can't restrict connections — logs a warning and runs the application with what it can
+enforce. With it, the application is not started, and
 `apps[].last_error` says why. `GET /api/status` reports what each application got:
 
 ```json

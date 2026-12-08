@@ -417,14 +417,14 @@ reach PHP. See [Egress proxy](EGRESS.md).
 [[egress.route]]
 name        = "openai"                   # called as http://127.0.0.1:9180/openai/…
 target      = "https://api.openai.com"
-secret_file = "/etc/askr/keys/openai"    # outside the application; chmod 600
+secret_file = "/var/lib/askr/keys/openai"    # a directory of its own, outside the application
 ```
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | string | — | First path segment. Letters, digits, `-`, `_`. Unique. |
 | `target` | string | — | `https://host[:port]`; `http://` only to loopback. No path. |
-| `secret_file` | path | — | The key. Absolute; refused inside anything the workers read. |
+| `secret_file` | path | — | The key. Absolute; refused inside anything the workers or an application read or write. Its directory is hidden whole, so it must be one of its own. |
 | `header` | string | `Authorization` | The header the key goes in. |
 | `value` | string | `Bearer {secret}` | The header's value. |
 | `timeout` | integer | `300` | Seconds to wait for the response headers. |
