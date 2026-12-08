@@ -708,6 +708,7 @@ fn main() -> anyhow::Result<()> {
                         ini: ini.or_else(|| std::env::var("ASKR_PHP_INI").ok()),
                         paranoid,
                         paranoid_sample,
+                        cow,
                     },
                     tls: config::TlsSection {
                         cert: tls_cert,
@@ -900,6 +901,8 @@ fn main() -> anyhow::Result<()> {
             let admin_listen = r.admin_listen;
             let paranoid = r.paranoid;
             let paranoid_sample = r.paranoid_sample;
+            // `--cow`, or `[worker] cow` in a config file.
+            let cow = r.cow;
             let verify_cfg = (r.verify, r.verify_requests, r.verify_timeout);
             let cache_slots = r.cache_slots;
             let cache_large_slots = r.cache_large_slots;
@@ -1109,7 +1112,7 @@ fn main() -> anyhow::Result<()> {
             if cow {
                 anyhow::ensure!(
                     config.worker_script.is_some(),
-                    "--cow requires --worker-script"
+                    "--cow requires --worker-script ([worker] script)"
                 );
                 anyhow::ensure!(
                     config.apps.is_empty(),

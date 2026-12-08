@@ -7,6 +7,8 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Added
 
+- **`[worker] cow`**: the CoW template from a config file. It was `--cow` alone, and
+  `--config` refuses other flags, so a configured server could not run it.
 - **Output guard** (`[server] output_guard = true`, `--output-guard`). A response that
   carries one of the application's secrets — `APP_KEY`, `*_PASSWORD`, `*_SECRET`, … read
   from the environment, each application's `.env` (as Laravel reads it: quotes, comments,
