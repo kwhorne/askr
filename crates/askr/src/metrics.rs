@@ -103,6 +103,9 @@ pub struct Metrics {
     pub guard_canary: AtomicU64,
     pub guard_unscanned: AtomicU64,
     pub guard_secrets: AtomicU64,
+    /// Workers and the processes beside them whose TCP connections are restricted to
+    /// `sandbox_connect`.
+    pub sandbox_connect: AtomicU64,
 }
 
 static METRICS_PTR: AtomicPtr<Metrics> = AtomicPtr::new(ptr::null_mut());

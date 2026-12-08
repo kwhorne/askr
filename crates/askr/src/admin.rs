@@ -37,6 +37,8 @@ pub struct Info {
     pub sandbox_required: bool,
     /// `sandbox_hide`, as configured.
     pub sandbox_hide: Vec<String>,
+    /// `sandbox_connect` with the ports Askr adds to it.
+    pub sandbox_connect: Vec<u16>,
     /// `output_guard`, as configured. What it guards and withheld comes from the metrics.
     pub output_guard: bool,
     /// The applications Askr runs, by name (as `/api/status` shows it) and slot, for
@@ -479,19 +481,22 @@ fn status_json(info: &Info) -> String {
     // unhardened, and that used to be invisible from here.
     let sandbox = {
         use std::sync::atomic::Ordering::Relaxed;
-        let (w, sc, ll, abi) = match crate::metrics::Metrics::get() {
+        let (w, sc, ll, abi, net) = match crate::metrics::Metrics::get() {
             Some(m) => (
                 m.sandbox_workers.load(Relaxed),
                 m.sandbox_seccomp.load(Relaxed),
                 m.sandbox_landlock.load(Relaxed),
                 m.sandbox_landlock_abi.load(Relaxed),
+                m.sandbox_connect.load(Relaxed),
             ),
-            None => (0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0),
         };
         SandboxDoc {
             configured: info.sandbox,
             required: info.sandbox_required,
             hidden: info.sandbox_hide.clone(),
+            connect: info.sandbox_connect.clone(),
+            connect_enforced: net,
             workers: w,
             seccomp: sc,
             landlock: ll,
@@ -747,6 +752,10 @@ struct WarningDoc {
     detail: &'static str,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(serde::Serialize)]
 struct SandboxDoc {
     configured: bool,
@@ -754,6 +763,14 @@ struct SandboxDoc {
     /// `sandbox_hide`: paths the workers can't read. Absent when nothing is hidden.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hidden: Vec<String>,
+    /// `sandbox_connect` with the ports Askr adds. Absent when connections are not
+    /// restricted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    connect: Vec<u16>,
+    /// Processes that restricted their connections to `connect`: the workers and the
+    /// queue, scheduler and sidecar processes beside them. Absent with `connect`.
+    #[serde(skip_serializing_if = "is_zero")]
+    connect_enforced: u64,
     workers: u64,
     seccomp: u64,
     landlock: u64,
@@ -1367,6 +1384,7 @@ mod tests {
             sandbox: false,
             sandbox_required: false,
             sandbox_hide: Vec::new(),
+            sandbox_connect: Vec::new(),
             output_guard: false,
             apps: Vec::new(),
             egress: None,
@@ -1405,6 +1423,7 @@ mod tests {
             sandbox: true,
             sandbox_required: false,
             sandbox_hide: vec!["/home".into()],
+            sandbox_connect: Vec::new(),
             output_guard: true,
             apps: Vec::new(),
             egress: None,

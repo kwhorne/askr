@@ -56,6 +56,8 @@ warning that names it and the key it was probably meant to be — at startup and
 | `sandbox` | bool | `false` | Linux hardening: seccomp no-exec. See [Sandbox](SANDBOX.md). |
 | `sandbox_write` | path[] | `[]` | Landlock: writes allowed only under these paths (enables the FS restriction). |
 | `sandbox_required` | bool | `false` | Refuse to serve if the sandbox doesn't fully apply. Needs `sandbox_write`. |
+| `sandbox_connect` | port[] | `[]` | Landlock: the workers, queue workers, scheduler and sidecars may connect only to these TCP ports, e.g. `[5432, 6379]`. Askr adds the ones it needs (egress, upstreams, `app_ports`, `shadow_to`, telemetry). By port, not address; UDP is not restricted. Linux 6.7+. Turns on `sandbox` as well. See [Sandbox](SANDBOX.md#limit-where-the-workers-connect). |
+| `app_ports` | string | — | Where the applications Askr runs listen, e.g. `"19200-19263"`: four ports per application at least. Defaults to that range with `sandbox_connect`; without it, the kernel picks each port. |
 | `sandbox_hide` | path[] | `[]` | Landlock: the workers can't read under these paths, e.g. `["/home", "/root"]`, nor other processes' `/proc` entries. What they need stays readable. Turns on `sandbox` (seccomp no-exec) as well. See [Sandbox](SANDBOX.md#hide-what-the-application-has-no-business-reading). |
 | `output_guard` | bool | `false` | Withhold a response that carries one of the application's secrets (`APP_KEY`, `*_PASSWORD`, `*_SECRET`, … from the environment and `.env`) or the canary Askr plants. See [Output guard](OUTPUT-GUARD.md). |
 | `output_guard_env` | string[] | `[]` | More variables to guard, e.g. `["OPENAI_API_KEY"]`. Needs `output_guard`. |

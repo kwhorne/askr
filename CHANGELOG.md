@@ -5,6 +5,18 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ## Unreleased
 
+### Added
+
+- **`sandbox_connect` for the PHP workers** (`[server] sandbox_connect = [5432, 6379]`,
+  `--sandbox-connect`; Linux 6.7+). The workers, and the queue workers, scheduler and
+  `[[sidecar]]` commands beside them, may open TCP connections only to the listed ports.
+  Askr adds the ports it needs itself: the egress proxy, upstreams, `shadow_to`,
+  telemetry, and the applications it runs. Those take their ports from `app_ports`
+  (`19200-19263` unless set), since an application moves to a new port with every start
+  and the workers' rules are fixed when they start. By port, not address, and UDP (DNS)
+  is not restricted; see [docs/SANDBOX.md](docs/SANDBOX.md#limit-where-the-workers-connect).
+  `/api/status` shows the ports and how many processes enforce them.
+
 ### Security
 
 - **A database URL's password was not guarded** (output guard). `DATABASE_URL`,

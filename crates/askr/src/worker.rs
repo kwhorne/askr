@@ -48,10 +48,11 @@ pub fn run_worker(
             write_paths: config.sandbox_write.clone(),
             hide,
             reallow: crate::sandbox::worker_reallow(&config),
+            connect: config.sandbox_connect.clone(),
             required: config.sandbox_required,
         });
     } else {
-        crate::egress::hide_here(&config);
+        crate::sandbox::restrict_outside(&config);
     }
 
     // Boot the interpreter (its own dedicated thread) before the runtime.

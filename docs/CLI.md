@@ -106,6 +106,7 @@ the other flags are ignored). See [Configuration](CONFIGURATION.md).
 | `--sandbox` | off | Linux hardening: seccomp no-exec. See [SANDBOX](SANDBOX.md). |
 | `--sandbox-write <DIR>` | — | Landlock: writes allowed only here (repeatable). |
 | `--sandbox-required` | off | Refuse to serve if the sandbox doesn't fully apply, instead of warning and serving unhardened. Needs `--sandbox-write`: Askr runs PHP in-process, so seccomp alone doesn't stop a webshell being written. |
+| `--sandbox-connect <PORT>` | — | Landlock: the workers may connect only to this TCP port (repeatable); Askr adds the ports it needs. By port, not address; UDP is not restricted. Linux 6.7+. Implies `--sandbox`. |
 | `--sandbox-hide <DIR>` | — | Landlock: the workers can't read under this path, nor other processes' `/proc` (repeatable). Implies `--sandbox`, so seccomp no-exec is on too. |
 | `--output-guard` | off | Withhold responses that carry an application secret or the canary. See [Output guard](OUTPUT-GUARD.md). |
 

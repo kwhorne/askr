@@ -109,7 +109,7 @@ curl -H "Authorization: Bearer $ASKR_ADMIN_TOKEN" http://host:9000/api/status
 | `verify` | The last verified reload (`[reload] verify`): `state` (`idle`, `replaying`, `done`), `recorded`, `replayed`, `identical`, `changed`, `flaky`, `regressed`, and `regressions` (`{url, before, after}`). Absent when verification is off. See [Deployment](DEPLOYMENT.md#verified-reloads). |
 | `rollout` | The rolling reload: `idle`, `rolling`, `ok`, `aborted` or `inconclusive`. |
 | `apps` | Each application Askr runs (`[server.app]` / `[site.app]`): `{name, state, pid, port, generation, uptime_secs, restarts, hangs, deploying, queue_workers, scheduler, last_error}`, and `sandbox` when it has one. Absent when there are none. See [Laravel Rust](LARAVEL-RUST.md#let-askr-run-it). |
-| `sandbox` | What the workers got: `{configured, required, workers, seccomp, landlock, landlock_abi}`, and `hidden` with `sandbox_hide`. See [Sandbox](SANDBOX.md). |
+| `sandbox` | What the workers got: `{configured, required, workers, seccomp, landlock, landlock_abi}`, `hidden` with `sandbox_hide`, and with `sandbox_connect` the ports (`connect`) and how many processes enforce them (`connect_enforced`). See [Sandbox](SANDBOX.md). |
 | `output_guard` | `{secrets, withheld, canary, unscanned}`. Absent when the guard is off. See [Output guard](OUTPUT-GUARD.md). |
 | `egress` | Per route: `{name, target, forwarded, failed, refused, limited, …}`. Absent without `[egress]`. See [Egress](EGRESS.md). |
 | `pids` | Live worker PIDs. |

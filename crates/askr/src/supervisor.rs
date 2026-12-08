@@ -435,6 +435,9 @@ pub(crate) fn supervise(
     // before the first fork, so every worker shares the master's.
     if !config.apps.is_empty() {
         crate::managed::init();
+        if let Some(range) = config.app_ports {
+            crate::managed::set_port_range(range);
+        }
     }
     let mut apps = crate::managed::Manager::new(config.apps.clone());
     let mut egress = crate::egress::Supervisor::new(config.egress.clone());
@@ -487,9 +490,11 @@ pub(crate) fn supervise(
                 };
                 crate::ns::set(&crate::ns::for_docroot(ns_root));
                 // Queue jobs, the scheduler and sidecar commands run the application's
-                // code too; the web worker does this with the rest of its sandbox.
+                // code too, and make most of its outgoing calls: kept from the key files
+                // and held to `sandbox_connect` like the web workers, which do this with
+                // the rest of their sandbox.
                 if kind != Kind::Web {
-                    crate::egress::hide_here(&config);
+                    crate::sandbox::restrict_outside(&config);
                 }
                 let code = match kind {
                     Kind::Web => {
@@ -593,6 +598,7 @@ pub(crate) fn supervise(
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect(),
+            sandbox_connect: config.sandbox_connect.clone(),
             output_guard: config.output_guard.enabled,
             apps: config
                 .apps
@@ -1288,6 +1294,7 @@ pub(crate) fn cow_child_setup(cc: &CowCtx, mask: &libc::sigset_t, template: libc
             write_paths: cc.config.sandbox_write.clone(),
             hide: cc.config.sandbox_hide.clone(),
             reallow: crate::sandbox::worker_reallow(&cc.config),
+            connect: cc.config.sandbox_connect.clone(),
             required: cc.config.sandbox_required,
         });
     }

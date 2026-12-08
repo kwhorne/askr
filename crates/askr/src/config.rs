@@ -617,6 +617,15 @@ pub struct ServerSection {
     /// `/proc` entries are hidden with them. What the workers need stays readable.
     #[serde(default)]
     pub sandbox_hide: Vec<PathBuf>,
+    /// The only TCP ports the workers, queue workers, scheduler and sidecars may connect
+    /// to, e.g. `[5432, 6379]`; Askr adds the ports it needs itself (Landlock ABI 4).
+    #[serde(default)]
+    pub sandbox_connect: Vec<u16>,
+    /// `"19200-19263"`: the ports the applications Askr runs listen on. Defaults to that
+    /// range with `sandbox_connect`, so the workers may reach them; otherwise the
+    /// kernel picks a port for each start.
+    #[serde(default)]
+    pub app_ports: Option<String>,
     /// Withhold a response that contains one of the application's secrets or the canary
     /// (see `crate::guard`).
     #[serde(default)]
@@ -1100,6 +1109,8 @@ impl Default for ServerSection {
             sandbox_required: false,
             sandbox_write: Vec::new(),
             sandbox_hide: Vec::new(),
+            sandbox_connect: Vec::new(),
+            app_ports: None,
             output_guard: false,
             output_guard_env: Vec::new(),
             output_guard_patterns: false,
@@ -1463,6 +1474,10 @@ impl FileConfig {
         let max_body_size = crate::parse_size(&self.server.max_body_size)?;
         check_output_guard(&self.server)?;
         check_hide(&self.server.sandbox_hide, "server.sandbox_hide")?;
+        anyhow::ensure!(
+            !self.server.sandbox_connect.contains(&0),
+            "server.sandbox_connect: 0 is not a port"
+        );
 
         if let Some(script) = &self.worker.script {
             anyhow::ensure!(
@@ -1641,6 +1656,53 @@ impl FileConfig {
                 }
             }
         }
+        // Where the applications Askr runs listen: a range the workers may reach when
+        // their connections are restricted, because an application moves to a new port
+        // with every start and the workers' rules can't follow it.
+        let app_ports = match &self.server.app_ports {
+            Some(r) => {
+                Some(parse_port_range(r).map_err(|e| anyhow::anyhow!("server.app_ports: {e}"))?)
+            }
+            None if !self.server.sandbox_connect.is_empty() && !apps.is_empty() => {
+                Some(DEFAULT_APP_PORTS)
+            }
+            None => None,
+        };
+        if let (Some((lo, hi)), false) = (app_ports, apps.is_empty()) {
+            let have = usize::from(hi - lo) + 1;
+            let need = APP_PORTS_EACH * apps.len();
+            anyhow::ensure!(
+                have >= need,
+                "server.app_ports: {lo}-{hi} is {have} ports, and {} applications need at \
+                 least {need}: each needs room for a new build beside the old ones while \
+                 they finish. Set a wider app_ports",
+                apps.len()
+            );
+        }
+        let sandbox_connect = if self.server.sandbox_connect.is_empty() {
+            Vec::new()
+        } else {
+            let mut needed: Vec<u16> = Vec::new();
+            if let Some(u) = &upstream {
+                needed.extend(u.ports());
+            }
+            for site in &sites {
+                if let Some(u) = &site.upstream {
+                    needed.extend(u.ports());
+                }
+            }
+            if let (Some((lo, hi)), false) = (app_ports, apps.is_empty()) {
+                needed.extend(lo..=hi);
+            }
+            if let Some(port) = egress.as_ref().and_then(|e| e.port()) {
+                needed.push(port);
+            }
+            if let Some(url) = &self.server.shadow_to {
+                needed.extend(url_port(url));
+            }
+            needed.extend(telemetry_ports());
+            worker_connect(&self.server.sandbox_connect, needed)
+        };
         let r = self.assemble(Checked {
             listen,
             docroot,
@@ -1656,6 +1718,8 @@ impl FileConfig {
             max_body_size,
             admin_listen,
             acme_http,
+            sandbox_connect,
+            app_ports,
         });
         if let Some(e) = &r.config.egress {
             // What the workers and every application must read, and what an application
@@ -1711,6 +1775,8 @@ impl FileConfig {
             max_body_size,
             admin_listen,
             acme_http,
+            sandbox_connect,
+            app_ports,
         } = checked;
         let tls_self_signed = self.tls.self_signed;
         // ACME counts as TLS: the resolved config has to say the server will speak HTTPS,
@@ -1754,10 +1820,13 @@ impl FileConfig {
                 sandbox: self.server.sandbox
                     || self.server.sandbox_required
                     || !self.server.sandbox_write.is_empty()
-                    || !self.server.sandbox_hide.is_empty(),
+                    || !self.server.sandbox_hide.is_empty()
+                    || !sandbox_connect.is_empty(),
                 sandbox_required: self.server.sandbox_required,
                 sandbox_write: self.server.sandbox_write,
                 sandbox_hide: self.server.sandbox_hide,
+                sandbox_connect,
+                app_ports,
                 output_guard: crate::guard::Settings {
                     enabled: self.server.output_guard,
                     env: self.server.output_guard_env,
@@ -2114,6 +2183,84 @@ pub fn l2_sharing_warning(config: &Config, l2: &[&str]) -> Option<String> {
 /// What validation computed on the way to [`FileConfig::assemble`]: the values that had
 /// to be parsed or looked up on disk to be checked at all, handed over rather than
 /// worked out a second time. See `assemble` for which raw fields these stand in for.
+/// `app_ports` with `sandbox_connect` and no range of its own: above the ports services
+/// usually take, below the kernel's ephemeral range.
+pub const DEFAULT_APP_PORTS: (u16, u16) = (19200, 19263);
+
+/// Ports per application in `app_ports`: the build serving, a new one starting beside it,
+/// and old ones still finishing their requests.
+const APP_PORTS_EACH: usize = 4;
+
+/// `"19200-19263"` → `(19200, 19263)`.
+pub fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
+    let (lo, hi) = s
+        .split_once('-')
+        .ok_or_else(|| format!("{s:?} is not a range like \"19200-19263\""))?;
+    let port = |p: &str| -> Result<u16, String> {
+        match p.trim().parse::<u16>() {
+            Ok(0) | Err(_) => Err(format!("{p:?} is not a port")),
+            Ok(n) => Ok(n),
+        }
+    };
+    let (lo, hi) = (port(lo)?, port(hi)?);
+    if lo > hi {
+        return Err(format!("{lo}-{hi} ends before it starts"));
+    }
+    Ok((lo, hi))
+}
+
+/// The port a URL names, or its scheme's: `http://127.0.0.1:4317` → 4317,
+/// `mysql://u:p@db/x` → 3306. `None` for a scheme without a known port.
+pub fn url_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host = &authority[authority.rfind('@').map_or(0, |i| i + 1)..];
+    let explicit = match host.rfind(']') {
+        // `[::1]:4317`
+        Some(end) => host[end + 1..].strip_prefix(':'),
+        None => host.rsplit_once(':').map(|(_, p)| p),
+    };
+    if let Some(p) = explicit {
+        return p.parse().ok().filter(|p| *p != 0);
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        "mysql" => Some(3306),
+        _ => None,
+    }
+}
+
+/// The ports of the telemetry a worker sends itself, when this build sends it: the
+/// observability database (`ASKR_OBSERV_DSN`) and the OpenTelemetry collector
+/// (`ASKR_OTEL_ENDPOINT`).
+pub fn telemetry_ports() -> Vec<u16> {
+    let mut ports = Vec::new();
+    if cfg!(feature = "observ") {
+        ports.extend(
+            std::env::var("ASKR_OBSERV_DSN")
+                .ok()
+                .and_then(|u| url_port(&u)),
+        );
+    }
+    if cfg!(feature = "otel") {
+        ports.extend(
+            std::env::var("ASKR_OTEL_ENDPOINT")
+                .ok()
+                .and_then(|u| url_port(&u)),
+        );
+    }
+    ports
+}
+
+/// `sandbox_connect` with what the workers need for Askr's own work, sorted, each once.
+pub fn worker_connect(listed: &[u16], needed: impl IntoIterator<Item = u16>) -> Vec<u16> {
+    let mut all: Vec<u16> = listed.iter().copied().chain(needed).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 pub(crate) struct Checked {
     pub listen: SocketAddr,
     /// As configured, made absolute ([`app_root`]); the namespace is a hash of it.
@@ -2135,6 +2282,10 @@ pub(crate) struct Checked {
     pub sites: Vec<crate::server::Site>,
     pub workers: usize,
     pub max_body_size: usize,
+    /// `sandbox_connect` with the ports Askr adds; empty when it is not set.
+    pub sandbox_connect: Vec<u16>,
+    /// `app_ports`, or its default when the workers' connections are restricted.
+    pub app_ports: Option<(u16, u16)>,
     pub admin_listen: Option<SocketAddr>,
     pub acme_http: Option<SocketAddr>,
 }
@@ -2295,6 +2446,93 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.php"), "<?php\n").unwrap();
         dir
+    }
+
+    /// `sandbox_connect` gets the ports the workers need for Askr's own work — the
+    /// upstream, the egress proxy, `shadow_to`, the applications' port range — and that
+    /// range defaults with it, wide enough for every application or refused.
+    #[test]
+    fn sandbox_connect_adds_what_the_workers_need_themselves() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = app_dir("connect");
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        let bin = dir.join("server");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let keys =
+            std::env::temp_dir().join(format!("askr-cfg-connect-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("k"), "sk-test").unwrap();
+        let body = |server: &str| {
+            format!(
+                "[server]\nlisten = \"127.0.0.1:18080\"\nroot = \"{root}/public\"\n{server}\n\
+                 [server.app]\ncommand = \"server\"\ndir = \"{root}\"\n\n\
+                 [egress]\nlisten = \"127.0.0.1:9181\"\n\n\
+                 [[egress.route]]\nname = \"api\"\ntarget = \"https://api.example.com\"\n\
+                 secret_file = \"{keys}/k\"\n",
+                root = dir.display(),
+                keys = keys.display(),
+            )
+        };
+        let resolved = |server: &str| FileConfig::parse(&body(server)).and_then(|c| c.resolve(4));
+
+        let r =
+            resolved("sandbox_connect = [5432, 6379, 5432]\nshadow_to = \"http://10.0.0.9:8081\"")
+                .unwrap();
+        assert!(r.config.sandbox, "sandbox_connect implies the sandbox");
+        assert_eq!(r.config.app_ports, Some(DEFAULT_APP_PORTS));
+        let c = &r.config.sandbox_connect;
+        for p in [5432, 6379, 9181, 8081, 19200, 19263] {
+            assert!(c.contains(&p), "{p} missing from {c:?}");
+        }
+        assert_eq!(c.iter().filter(|p| **p == 5432).count(), 1, "{c:?}");
+        assert!(!c.contains(&19264), "{c:?}");
+
+        // Without sandbox_connect nothing is restricted, and the kernel picks app ports.
+        let r = resolved("").unwrap();
+        assert!(r.config.sandbox_connect.is_empty());
+        assert_eq!(r.config.app_ports, None);
+
+        // A range of one's own, and one too narrow for the applications.
+        let r = resolved("sandbox_connect = [5432]\napp_ports = \"20000-20003\"").unwrap();
+        assert_eq!(r.config.app_ports, Some((20000, 20003)));
+        assert!(r.config.sandbox_connect.contains(&20003));
+        let e = format!(
+            "{:#}",
+            resolved("app_ports = \"20000-20002\"").err().unwrap()
+        );
+        assert!(e.contains("app_ports") && e.contains("at least 4"), "{e}");
+        let e = format!("{:#}", resolved("sandbox_connect = [0]").err().unwrap());
+        assert!(e.contains("not a port"), "{e}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&keys);
+    }
+
+    #[test]
+    fn ports_come_from_urls_and_ranges() {
+        assert_eq!(url_port("http://127.0.0.1:4317"), Some(4317));
+        assert_eq!(url_port("https://collector.example.com/v1"), Some(443));
+        assert_eq!(
+            url_port("mysql://askr:p@ss:w0rd@db.internal/observ"),
+            Some(3306)
+        );
+        assert_eq!(
+            url_port("mysql://askr:secret@db.internal:3307/observ"),
+            Some(3307)
+        );
+        assert_eq!(url_port("http://[::1]:8081/x"), Some(8081));
+        assert_eq!(url_port("http://[::1]/x"), Some(80));
+        assert_eq!(url_port("redis://cache"), None);
+        assert_eq!(url_port("not a url"), None);
+        assert_eq!(parse_port_range("19200-19263"), Ok((19200, 19263)));
+        assert!(parse_port_range("19263-19200").is_err());
+        assert!(parse_port_range("0-10").is_err());
+        assert!(parse_port_range("19200").is_err());
+        assert_eq!(
+            worker_connect(&[6379, 5432], [80, 5432]),
+            vec![80, 5432, 6379]
+        );
     }
 
     /// One application is the normal case and says nothing; a second one — a `[[site]]`,

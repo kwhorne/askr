@@ -106,6 +106,53 @@ or out of what is hidden, and a file directly in a directory above a hidden path
 when `/tmp/keys` is hidden) can't be moved to another directory, though it can be read,
 written and renamed where it is.
 
+## Limit where the workers connect
+
+```toml
+[server]
+sandbox_connect = [5432, 6379, 587]   # the database, Redis, SMTP
+```
+
+Or `--sandbox-connect 5432 --sandbox-connect 6379`. The PHP workers, and the queue
+workers, scheduler and `[[sidecar]]` commands beside them, may then open TCP connections
+only to those ports. PHP can't reach the cloud's metadata service
+(`169.254.169.254:80`), an internal service on a port you didn't list, or a port of an
+attacker's choosing to send data out. This needs Landlock ABI 4 (Linux 6.7). It turns on
+`sandbox` (seccomp no-exec) as well.
+
+Askr adds the ports the workers need for its own work, so listing them is not your job:
+
+- the [egress proxy](EGRESS.md)'s port: call outside APIs through it, and you need not
+  list 443 at all;
+- the ports of each `upstream`;
+- `shadow_to`'s port, and those of `ASKR_OBSERV_DSN` and `ASKR_OTEL_ENDPOINT` in a build
+  that sends them;
+- the port range of the [applications Askr runs](#applications-askr-runs), `app_ports`.
+
+An application Askr runs gets a new port each time it starts: at a deploy, after a crash,
+and when it is replaced because it stopped answering. The workers keep running through
+all of that, and their rules are fixed when they start. With `sandbox_connect`, the
+applications therefore take their ports from a range the workers may reach,
+`app_ports`, `19200-19263` unless you set one. It needs four ports per application, room
+for a new build beside old ones that are still finishing their requests; Askr refuses a
+narrower range. Without `sandbox_connect`, the kernel picks the ports as before.
+
+Askr logs the full list at startup, and `/api/status` shows it as `sandbox.connect`.
+
+What it doesn't do:
+
+- **It goes by port, not address.** Landlock has no address rules. With 5432 listed, PHP
+  may connect to port 5432 on any host; with 443 listed, to any HTTPS server, which is
+  why the egress proxy is the better route out.
+- **UDP is not restricted, and DNS with it.** HTTP/3 is UDP too.
+- **Unix sockets are not affected.**
+- **DNS over TCP (port 53)** is refused unless you list 53. A resolver falls back to TCP
+  for a large answer.
+- One list holds for every site, since the workers serve them all.
+
+On an older kernel the workers log a warning and connect where they like. With
+`sandbox_required`, they refuse to serve, as they do for the rest of the sandbox.
+
 ## Fail closed: `--sandbox-required`
 
 By default the sandbox is **advisory**. A kernel without Landlock, a container without
@@ -137,14 +184,16 @@ the sandbox cannot keep.
 `/api/status` reports the sandbox twice, side by side:
 
 ```json
-"sandbox": {"configured": true, "required": true, "hidden": ["/home", "/root"], "workers": 8, "seccomp": 8, "landlock": 8, "landlock_abi": 1}
+"sandbox": {"configured": true, "required": true, "hidden": ["/home", "/root"], "connect": [5432, 6379, 9180], "connect_enforced": 10, "workers": 8, "seccomp": 8, "landlock": 8, "landlock_abi": 1}
 ```
 
 `configured` and `required` are what you asked for. `workers`, `seccomp` and `landlock`
 are counted by the workers themselves as they apply it. A fleet where `workers` is 8 and
 `landlock` is 6 is serving two workers unhardened — which, without `sandbox_required`,
 is exactly the condition that used to log a warning and otherwise look identical to
-success. Alert on `seccomp < workers` or `landlock < workers`.
+success. Alert on `seccomp < workers` or `landlock < workers`. `connect_enforced` counts
+the processes that restricted their connections to `connect`: the workers and the queue,
+scheduler and sidecar processes beside them.
 
 ## Config file
 
@@ -154,6 +203,8 @@ sandbox = true
 sandbox_write = ["/var/www/app/storage", "/var/www/app/bootstrap/cache", "/tmp"]
 sandbox_required = false   # true = refuse to serve unhardened (needs sandbox_write)
 sandbox_hide = ["/home", "/root", "/srv"]
+sandbox_connect = [5432, 6379]   # Linux 6.7+; Askr adds its own
+# app_ports = "19200-19263"      # where the applications Askr runs listen
 ```
 
 ## Verified
