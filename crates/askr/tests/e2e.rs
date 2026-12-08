@@ -5197,6 +5197,10 @@ def note(line):
 cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
 version = open(os.path.join(base, "version")).read().strip()
 pid = os.getpid()
+print(f"said {cmd} out", flush=True)
+print(f"said {cmd} err", file=sys.stderr, flush=True)
+if os.path.exists(os.path.join(base, "long-line")):
+    print("L" * 70000, flush=True)
 if cmd == "migrate":
     note(f"migrate {version}")
     if os.path.exists(os.path.join(base, "slow-migrate")):
@@ -6012,6 +6016,85 @@ listen = "127.0.0.1:{ADMIN}"
 
 /// `[worker] cow` runs the CoW template from a config file, and the template, as the
 /// master would, removes the presence members of a worker that was killed.
+/// Every line an application writes says which of its processes wrote it; a line too long
+/// to pass on whole is split, each piece saying so too. `log_prefix = false` leaves it be.
+#[test]
+fn an_apps_output_says_which_process_wrote_it() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    for prefixed in [true, false] {
+        let dir = unique_dir("app-log");
+        let app = dir.join("app");
+        let log = dir.join("fake.log");
+        fake_release(&app, "1", &["long-line"]);
+        point_current(&app, "1");
+        let s = Server::start_in(
+            dir.clone(),
+            &[],
+            &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+
+[server.app]
+command = "fake-app"
+release = ["migrate"]
+queue = 1
+log_prefix = {PREFIX}
+env = { FAKE_LOG = "{LOG}" }
+"#
+            .replace("{LOG}", log.to_str().unwrap())
+            .replace("{PREFIX}", &prefixed.to_string()),
+        );
+        let pid = pid_in(&get(s.port, "/").body);
+        assert!(pid > 0);
+        wait_for("the queue worker", Duration::from_secs(10), || {
+            s.log_contents().contains("said queue:work err")
+        });
+        let out = s.log_contents();
+        let lines: Vec<&str> = out.lines().collect();
+        let has = |want: &str| lines.contains(&want);
+        let starts = |want: &str| lines.iter().any(|l| l.starts_with(want));
+        if prefixed {
+            let web = format!("server web[{pid}] | ");
+            assert!(has(&format!("{web}said serve out")), "{out}");
+            assert!(has(&format!("{web}said serve err")), "{out}");
+            assert!(starts("server release["), "{out}");
+            assert!(
+                lines.iter().any(
+                    |l| l.starts_with("server release[") && l.ends_with("] | said migrate out")
+                ),
+                "{out}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("server queue[")
+                        && l.ends_with("] | said queue:work err")),
+                "{out}"
+            );
+            let long: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| l.strip_prefix(web.as_str()))
+                .filter(|l| l.starts_with('L'))
+                .collect();
+            assert_eq!(long.len(), 2, "a 70 000-byte line is two pieces");
+            assert!(long.iter().all(|l| l.bytes().all(|b| b == b'L')));
+            assert_eq!(long.iter().map(|l| l.len()).sum::<usize>(), 70_000);
+            assert!(!has("said serve out"), "{out}");
+        } else {
+            assert!(has("said serve out"), "{out}");
+            assert!(has("said migrate err"), "{out}");
+            assert!(has("said queue:work out"), "{out}");
+            assert!(has(&"L".repeat(70_000)));
+            assert!(!out.contains(" | said "), "{out}");
+        }
+    }
+}
+
 #[test]
 fn a_cow_template_sweeps_the_members_of_a_dead_worker() {
     let worker = "<?php\naskr_cow_ready();\nwhile (askr_handle_request(function (array $r): int { echo 'cow'; return 200; })) {}\n";

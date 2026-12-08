@@ -73,6 +73,7 @@ queue   = 1
 | `sandbox_hide` | `[]` | Linux: paths it may not read, e.g. `["/home", "/root"]`, and other processes' `/proc` entries. Its build and `.env` stay readable. |
 | `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. |
 | `sandbox_required` | `false` | Don't start it unless the kernel enforces all of the sandbox. |
+| `log_prefix` | `true` | Start each line it writes with the process that wrote it: `shop.test web[4242] \| …`. `false` passes its output on as it is. See **Output** below. |
 
 `upstream_timeout` and `upstream_retry` apply as they do to `upstream`. `upstream` and `app`
 can't both be set on the same server or site. `--cow` can't run applications.
@@ -158,8 +159,27 @@ and Askr waits for all of them. On Linux the processes Askr started also get SIG
 Askr itself is killed; what those started gets it only if they pass it on.
 
 **Output.** The application's stdout and stderr go where Askr's go (the journal, under
-systemd). Each process runs in its own process group, so Ctrl+C in a terminal reaches Askr,
-which then stops the application in order.
+systemd), each line starting with the site, the process and its pid:
+
+```text
+shop.test release[4238] | a line `migrate --force` wrote
+shop.test web[4242] | a line the server wrote
+shop.test queue[4250] | a line a queue worker wrote
+```
+
+`web` is the server, `queue` a `queue:work`, `schedule` the `schedule:work`, `release`
+a `release` command; the name is `server` under `[server.app]`. stdout stays stdout and
+stderr stays stderr. A line is passed on whole, so the lines of different processes never
+mix; one longer than 64 KiB is split, each piece with the prefix. What a process starts
+writes through it too, under its pid. Askr passes the lines on, so if Askr itself is
+killed (SIGKILL, out of memory), what the application writes after that is lost.
+
+`log_prefix = false` hands the processes Askr's stdout and stderr as they are, for a log
+shipper that reads one JSON object per line. Askr then can't tell which process wrote a
+line.
+
+Each process runs in its own process group, so Ctrl+C in a terminal reaches Askr, which
+then stops the application in order.
 
 **Secrets.** With `output_guard = true` under `[server]`, a response from the application
 that carries one of its secrets — `APP_KEY`, `DB_PASSWORD`, `*_SECRET`, read from its `.env`
