@@ -78,6 +78,10 @@ queue   = 1
 `upstream_timeout` and `upstream_retry` apply as they do to `upstream`. `upstream` and `app`
 can't both be set on the same server or site. `--cow` can't run applications.
 
+To find what the `sandbox_*` keys should say, run it on staging with
+[`sandbox_learn`](SANDBOX.md#learn-what-the-application-needs): `askr sandbox-report`
+suggests them from what its processes did.
+
 **How it starts.** Askr runs the `release` commands, then starts the binary with
 `SERVER_HOST=127.0.0.1`, `SERVER_PORT` set to a free port (from `[server] app_ports`
 when that is set, or with the workers' [`sandbox_connect`](SANDBOX.md#limit-where-the-workers-connect)),

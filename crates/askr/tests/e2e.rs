@@ -6914,6 +6914,109 @@ listen = "127.0.0.1:{ADMIN}"
     drop((php_to, sidecar_to));
 }
 
+/// `sandbox_learn` with an application Askr runs: its processes are watched from their
+/// first instruction, nothing is refused meanwhile — its own `sandbox_write` included —
+/// and the report suggests `[server.app]` keys relative to it, the same in every build,
+/// apart from what the PHP workers did. Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_learn_watches_an_application_askr_runs() {
+    if !have_python() {
+        eprintln!("skipped: needs python3 for the stand-in application");
+        return;
+    }
+    let dir = unique_dir("learn-app");
+    let app = dir.join("app");
+    let rel = fake_release(&app, "1", &[]);
+    std::fs::create_dir_all(rel.join("storage")).unwrap();
+    point_current(&app, "1");
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = target.local_addr().unwrap().port();
+    let learned = dir.join("learn.json");
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+sandbox_learn = "{LEARN}"
+
+[server.app]
+command = "fake-app"
+queue = 1
+sandbox_write = ["storage"]
+env = { FAKE_LOG = "{ROOT}/current/storage/fake.log" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LEARN}", learned.to_str().unwrap()),
+    );
+    s.wait_admin();
+    // Outside its sandbox_write, and to a port it doesn't list: both go through.
+    assert_eq!(get(s.port, "/try-write/public/learned").body, "wrote");
+    assert_eq!(
+        get(s.port, &format!("/try-connect/{port}")).body,
+        "connected"
+    );
+    let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    let sandbox = &status["apps"][0]["sandbox"];
+    assert_eq!(sandbox["level"], "none", "{sandbox}");
+    assert!(
+        sandbox["missing"]
+            .as_str()
+            .is_some_and(|m| m.contains("sandbox_learn")),
+        "{sandbox}"
+    );
+
+    let report = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_askr"))
+            .arg("sandbox-report")
+            .arg(&learned)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    wait_for(
+        "the application's connection",
+        Duration::from_secs(15),
+        || learned.exists() && report().contains(&format!("{port} tcp")),
+    );
+    let r = report();
+    let (workers, app_part) = r
+        .split_once("\n[server.app]\n")
+        .unwrap_or_else(|| panic!("no [server.app] in\n{r}"));
+    let line = |part: &str, key: &str| {
+        part.lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("no {key} in\n{r}"))
+            .to_string()
+    };
+    // Through `current` (the log) and in the build it resolved to (the write): relative.
+    let write = line(app_part, "sandbox_write");
+    assert!(
+        write.contains("\"storage\"") && write.contains("\"public\""),
+        "{r}"
+    );
+    assert!(!write.contains("releases"), "{r}");
+    assert!(
+        line(app_part, "sandbox_connect").contains(&port.to_string()),
+        "{r}"
+    );
+    // What the application did is not put down to the workers.
+    assert!(
+        !line(workers, "sandbox_connect").contains(&port.to_string()),
+        "{r}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&learned).unwrap()).unwrap();
+    let dirs = json["apps"]["server"]["dirs"].to_string();
+    assert!(dirs.contains("releases/1"), "the build it ran in: {dirs}");
+    drop(target);
+}
+
 /// `sandbox_hide` for the PHP workers: the hidden directory and other processes'
 /// environments are unreadable, while the application, a shared `.env` it links to and
 /// the rest of the system are not. Linux with Landlock only.

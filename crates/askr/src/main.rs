@@ -1540,8 +1540,24 @@ fn start_learning(file: PathBuf, config: &server::Config) -> anyhow::Result<()> 
             add(parent);
         }
     }
+    // Each application Askr runs, with its directory as configured (`current`) and as
+    // it resolves now; the builds it runs in are added as they start.
+    let mut learned_apps = std::collections::BTreeMap::new();
     for a in &config.apps {
-        add(&std::fs::canonicalize(&a.dir).unwrap_or_else(|_| a.dir.clone()));
+        let resolved = std::fs::canonicalize(&a.dir).unwrap_or_else(|_| a.dir.clone());
+        add(&resolved);
+        let configured = std::path::absolute(&a.dir).unwrap_or_else(|_| a.dir.clone());
+        let dirs = [configured, resolved]
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect();
+        learned_apps.insert(
+            a.name.clone(),
+            learn::AppLearned {
+                dirs,
+                ..learn::AppLearned::default()
+            },
+        );
     }
     let top_level = std::fs::read_dir("/")
         .map(|d| {
@@ -1553,9 +1569,9 @@ fn start_learning(file: PathBuf, config: &server::Config) -> anyhow::Result<()> 
         .unwrap_or_default();
     tracing::warn!(
         file = %file.display(),
-        "sandbox learning: every file the workers and sidecars open and every connection \
-         they make is noted, and waits for the master while it is. For staging, not \
-         production. The Landlock rules are off meanwhile; see `askr sandbox-report`"
+        "sandbox learning: every file the workers, sidecars and applications open and every \
+         connection they make is noted, and waits for the master while it is. For staging, \
+         not production. The Landlock rules are off meanwhile; see `askr sandbox-report`"
     );
     learn::start(
         file,
@@ -1564,6 +1580,7 @@ fn start_learning(file: PathBuf, config: &server::Config) -> anyhow::Result<()> 
             askr_ports: config.askr_ports.clone(),
             top_level,
         },
+        learned_apps,
     );
     Ok(())
 }
