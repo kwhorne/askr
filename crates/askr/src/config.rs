@@ -1620,7 +1620,7 @@ impl FileConfig {
             // proxy even where its own connections are limited.
             for a in &mut apps {
                 let sb = a.sandbox.get_or_insert_with(Default::default);
-                sb.hide.extend(e.secret_files());
+                sb.hide.extend(e.secret_dirs());
                 if let (false, Some(port)) = (sb.connect.is_empty(), e.port()) {
                     if !sb.connect.contains(&port) {
                         sb.connect.push(port);
@@ -1645,12 +1645,23 @@ impl FileConfig {
             acme_http,
         });
         if let Some(e) = &r.config.egress {
+            // What the workers and every application must read, and what an application
+            // may write: its build, its binary's directory, its `sandbox_write` paths
+            // (relative ones from the build), and where their top-level links lead.
             let mut readable = crate::sandbox::worker_reallow(&r.config);
+            let mut writable: Vec<PathBuf> = Vec::new();
             for a in &r.config.apps {
-                let dirs = vec![a.dir.clone()];
+                let mut dirs = vec![a.dir.clone()];
+                if let Some(bin) = a.dir.join(&a.command).parent() {
+                    dirs.push(bin.to_path_buf());
+                }
                 readable.extend(crate::sandbox::with_link_targets(dirs));
+                if let Some(sb) = &a.sandbox {
+                    let w = sb.write.iter().map(|p| a.dir.join(p)).collect();
+                    writable.extend(crate::sandbox::with_link_targets(w));
+                }
             }
-            crate::egress::check_outside(e, &readable)?;
+            crate::egress::check_outside(e, &readable, &writable)?;
         }
         Ok(r)
     }

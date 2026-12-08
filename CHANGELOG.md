@@ -26,7 +26,8 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   them every other process's `/proc` entry, environment included. Everything else stays
   readable — Askr grants the complement, since Landlock only allows — and so does what
   the process needs under a hidden path: its application, its write paths and where its
-  top-level links (`.env`, `storage`) lead. See
+  top-level links (`.env`, `storage`) lead. Files can be moved between directories the
+  process may read (Landlock ABI 2), never into or out of what is hidden. See
   [docs/SANDBOX.md](docs/SANDBOX.md#hide-what-the-application-has-no-business-reading).
 - **Hung applications are replaced.** Askr asks the serving server's `/up` every
   `health_interval` (10 s). After `health_failures` (3) checks in a row with no answer
@@ -56,7 +57,9 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   cookies and origin are dropped, and responses stream. The proxy is a process of its
   own that reads the key files itself, is not dumpable, and is the only process that
   can read them: workers and applications Askr runs have them hidden with Landlock,
-  `sandbox` or not, and a key file inside anything PHP must read is refused at startup.
+  `sandbox` or not. The directory that holds a key file is hidden whole, so it must be one
+  of its own: a key file inside anything PHP or an application must read or may write, or
+  in a directory that holds such a path, is refused at startup.
   A reload re-reads the keys. Without Landlock Askr warns, and `required = true` refuses
   to start. A route can be held to `paths` (prefixes on the API), `methods` and a `rate`
   (requests a minute: `403`, `405` and `429` with `Retry-After`), so a compromised
@@ -91,6 +94,22 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   while a key file was being replaced by delete-and-write could read the new key.
   A path that doesn't exist is now hidden where it would appear. Found by the egress
   e2e test, which now starts a worker while the key is missing.
+- **A key renamed over the old one was readable** (Linux, egress proxy). Landlock grants
+  files, not names, and only the key file itself was hidden, so a new key written beside
+  it (`openai.key.new`) was granted to every worker that started then, and once renamed
+  over the key, it *was* the key. The directory that holds each key file is now hidden
+  whole, and a key file in a directory that also holds something PHP must read is
+  refused at startup. Found by the review before release; the egress e2e test now
+  rotates a key by renaming.
+- **A docroot directly under `/` voided `sandbox_hide`** (Linux). The directory above
+  each docroot is granted to the workers whole, and for a docroot of `/app` that is `/`,
+  which held every hidden path and key. A path the workers must read that holds a hidden
+  one is now granted around it, and logged at startup unless it is `/`.
+- **A kernel that can't refuse truncating was not mentioned** (Linux before 6.2, Landlock
+  ABI 3): under `sandbox_write`, a file outside the write paths could still be emptied,
+  though not written. The workers now log a warning saying so and serve as before,
+  `sandbox_required` or not. An application Askr runs with `sandbox_required` is not
+  started on such a kernel, and `apps[].sandbox.missing` says why.
 - Dependencies updated past four RustSec advisories: `serde_json` 1.0.157
   (RUSTSEC-2026-0650, a stack overflow parsing untrusted JSON — Askr parses the frames
   WebSocket clients send to the Pusher endpoint, so one client could crash a worker;

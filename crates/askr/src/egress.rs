@@ -98,6 +98,29 @@ impl Settings {
         self.routes.iter().map(|r| r.secret_file.clone()).collect()
     }
 
+    /// What is hidden: the directories that hold the key files, whole — the one each
+    /// `secret_file` names and, if it is a link, the one it leads to.
+    ///
+    /// Not the files alone. Landlock grants files, not names: hiding a key file grants
+    /// each file beside it as it is when a worker starts, so an `openai.key.tmp` written
+    /// to be renamed over the key was granted, and once renamed it *was* the key, readable
+    /// by that worker. A directory hidden whole hides whatever is renamed into it.
+    pub fn secret_dirs(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for f in self.secret_files() {
+            let real = f.canonicalize().ok();
+            for d in [f.parent(), real.as_deref().and_then(|r| r.parent())]
+                .into_iter()
+                .flatten()
+            {
+                if !out.iter().any(|o| o == d) {
+                    out.push(d.to_path_buf());
+                }
+            }
+        }
+        out
+    }
+
     /// The TCP port, for `sandbox_connect`.
     pub fn port(&self) -> Option<u16> {
         match &self.listen {
@@ -413,9 +436,9 @@ fn roots(s: &Settings) -> anyhow::Result<rustls::RootCertStore> {
     Ok(roots)
 }
 
-/// The paths a worker must not read: the key files.
+/// The paths a worker must not read: the directories of the key files.
 pub fn hidden(settings: Option<&Settings>) -> Vec<PathBuf> {
-    settings.map(Settings::secret_files).unwrap_or_default()
+    settings.map(Settings::secret_dirs).unwrap_or_default()
 }
 
 /// Hide the key files from this process, which runs the application's code without the
@@ -426,8 +449,7 @@ pub fn hide_here(config: &crate::server::Config) {
     let Some(e) = &config.egress else {
         return;
     };
-    let hidden =
-        crate::sandbox::hide_only(e.secret_files(), crate::sandbox::worker_reallow(config));
+    let hidden = crate::sandbox::hide_only(e.secret_dirs(), crate::sandbox::worker_reallow(config));
     if !hidden && e.required {
         tracing::error!(
             "[egress] required = true, and the key files could not be hidden from this \
@@ -437,24 +459,79 @@ pub fn hide_here(config: &crate::server::Config) {
     }
 }
 
-/// A key file inside something PHP must read is a key PHP can read: the hiding grants
-/// those directories whole. Refused, with where to put it instead.
-pub fn check_outside(s: &Settings, readable: &[PathBuf]) -> anyhow::Result<()> {
+/// Where a key file must not be, refused at startup with where to put it instead:
+///
+/// * inside something PHP or an application must read (`readable`), or that an
+///   application may write (`writable`) — what a process may write it may read, and the
+///   hiding cannot take back a directory granted whole;
+/// * in a directory that holds any of those, or in `/`: the key's directory is hidden
+///   whole, so it must be a directory of its own.
+pub fn check_outside(
+    s: &Settings,
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+) -> anyhow::Result<()> {
+    const WHERE: &str = "Keep key files in a directory of their own, outside the \
+                         applications and Askr's own directory: e.g. /var/lib/askr/keys, \
+                         or /run/credentials with systemd's LoadCredential.";
+    let real = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     for r in &s.routes {
-        let file = r
-            .secret_file
-            .canonicalize()
-            .unwrap_or_else(|_| r.secret_file.clone());
-        if let Some(dir) = readable.iter().find(|d| file.starts_with(d)) {
+        let file = real(&r.secret_file);
+        let inside = |paths: &[PathBuf]| paths.iter().find(|d| file.starts_with(d)).cloned();
+        // `/` (the directory above a docroot of `/app`) is never granted whole when
+        // something is hidden: everything but the hidden paths is, as without it.
+        let readable_dirs: Vec<PathBuf> = readable
+            .iter()
+            .filter(|d| d.parent().is_some())
+            .cloned()
+            .collect();
+        if let Some(dir) = inside(&readable_dirs) {
             anyhow::bail!(
                 "[[egress.route]] {}: secret_file {} is inside {}, which the application \
-                 must be able to read — so it could read the key too. Keep key files outside \
-                 the application and Askr's own directory, e.g. /etc/askr/keys or \
-                 /run/credentials (systemd LoadCredential).",
+                 must be able to read — so it could read the key too. {WHERE}",
                 r.name,
                 r.secret_file.display(),
                 dir.display()
             );
+        }
+        if let Some(dir) = inside(writable) {
+            anyhow::bail!(
+                "[[egress.route]] {}: secret_file {} is inside {}, which an application may \
+                 write — so it could read the key too. {WHERE}",
+                r.name,
+                r.secret_file.display(),
+                dir.display()
+            );
+        }
+        for dir in [
+            r.secret_file.parent().map(real),
+            file.parent().map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if dir.parent().is_none() {
+                anyhow::bail!(
+                    "[[egress.route]] {}: secret_file {} is in /, and the directory of a key \
+                     file is hidden whole. {WHERE}",
+                    r.name,
+                    r.secret_file.display()
+                );
+            }
+            if let Some(p) = readable
+                .iter()
+                .chain(writable)
+                .find(|p| p.starts_with(&dir))
+            {
+                anyhow::bail!(
+                    "[[egress.route]] {}: secret_file {} is in {}, which also holds {} — and \
+                     the directory of a key file is hidden whole. {WHERE}",
+                    r.name,
+                    r.secret_file.display(),
+                    dir.display(),
+                    p.display()
+                );
+            }
         }
     }
     Ok(())
@@ -1199,8 +1276,20 @@ mod tests {
             required: false,
             ca_file: None,
         };
-        let e = check_outside(&s, &[PathBuf::from("/var/www/app/shared")]).unwrap_err();
+        let ok = |readable: &[&str], writable: &[&str]| {
+            let v = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+            check_outside(&s, &v(readable), &v(writable))
+        };
+        let e = ok(&["/var/www/app/shared"], &[]).unwrap_err();
         assert!(e.to_string().contains("could read the key"), "{e}");
-        assert!(check_outside(&s, &[PathBuf::from("/var/www/app/current")]).is_ok());
+        // Where an application may write, it may read.
+        let e = ok(&[], &["/var/www/app"]).unwrap_err();
+        assert!(e.to_string().contains("may write"), "{e}");
+        // The key's directory is hidden whole, so it may hold nothing else that is needed.
+        let e = ok(&["/var/www/app/shared/public"], &[]).unwrap_err();
+        assert!(e.to_string().contains("hidden whole"), "{e}");
+        assert!(ok(&["/var/www/app/current"], &["/var/www/app/storage"]).is_ok());
+        // `/`, above a docroot of `/app`, holds everything and grants nothing hidden.
+        assert!(ok(&["/", "/app"], &[]).is_ok());
     }
 }

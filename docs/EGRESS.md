@@ -16,7 +16,7 @@ counts every call. They can't take the key with them.
 [[egress.route]]
 name        = "openai"
 target      = "https://api.openai.com"
-secret_file = "/etc/askr/keys/openai"
+secret_file = "/var/lib/askr/keys/openai"
 ```
 
 ```dotenv
@@ -57,19 +57,19 @@ Common APIs:
 [[egress.route]]
 name        = "anthropic"
 target      = "https://api.anthropic.com"
-secret_file = "/etc/askr/keys/anthropic"
+secret_file = "/var/lib/askr/keys/anthropic"
 header      = "x-api-key"
 value       = "{secret}"
 
 [[egress.route]]
 name        = "stripe"
 target      = "https://api.stripe.com"
-secret_file = "/etc/askr/keys/stripe"
+secret_file = "/var/lib/askr/keys/stripe"
 
 [[egress.route]]
 name        = "postmark"
 target      = "https://api.postmarkapp.com"
-secret_file = "/etc/askr/keys/postmark"
+secret_file = "/var/lib/askr/keys/postmark"
 header      = "X-Postmark-Server-Token"
 value       = "{secret}"
 ```
@@ -90,7 +90,7 @@ more:
 [[egress.route]]
 name        = "openai"
 target      = "https://api.openai.com"
-secret_file = "/etc/askr/keys/openai"
+secret_file = "/var/lib/askr/keys/openai"
 paths       = ["/v1/chat/completions", "/v1/embeddings"]
 methods     = ["POST"]
 rate        = 120        # requests a minute
@@ -180,8 +180,9 @@ it. A refused or limited call is logged as a warning.
 Write the new key to the file and reload (`systemctl reload askr`, `kill -HUP`, or
 `POST /api/reload`). The proxy reads every key file again. There's no restart, and
 requests already in flight finish with the key they had. Writing it in place, renaming
-a new file over it, or deleting and writing it again all keep it hidden from PHP, even
-from a worker that started while the file was missing.
+a new file over it, deleting and writing it again, or Kubernetes' `..data` swap of a
+mounted secret all keep it hidden from PHP, even from a worker that started while the
+file was missing, since the whole directory is hidden.
 
 ## What it relies on
 
@@ -203,10 +204,19 @@ The key has to be somewhere PHP can't reach.
 - **Key files outside the application.** Hiding a file can't take it out of a directory
   PHP must read. Askr refuses to start if a `secret_file` is inside the docroot, the
   directory above it, an application's directory, Askr's own directory, or anything
-  else the workers must read (where `.env` and `storage` links lead, for example). Put the keys
-  in `/etc/askr/keys` (`chmod 600`, owned by Askr's user), or use systemd's
-  `LoadCredential=` and point `secret_file` at `/run/credentials/askr.service/…`. Askr
-  warns about a key file other users can read.
+  else the workers must read (where `.env` and `storage` links lead, for example), or
+  anywhere an application Askr runs may write. Put the keys in `/var/lib/askr/keys`
+  (`chmod 700`, owned by Askr's user), or use systemd's `LoadCredential=` and point
+  `secret_file` at `/run/credentials/askr.service/…`. Askr warns about a key file other
+  users can read.
+- **A directory of their own.** What is hidden is the directory that holds the key files,
+  whole, not the files one by one: Landlock grants files, not names, so a file written
+  beside a hidden key and renamed over it would be readable. The directory must therefore
+  hold nothing PHP or an application needs, and Askr refuses to start if it does, or if
+  it is `/`. Avoid `/etc/askr/keys`: the files beside a hidden directory, and beside each
+  directory above it, are granted as they are when a worker starts, so an `/etc/hosts` or
+  `/etc/resolv.conf` replaced later is unreadable to the workers until they restart.
+  Askr warns about a hidden path under `/etc`.
 
 Without Landlock (macOS, or a Linux kernel older than 5.13), the proxy still works and
 still keeps the keys out of the application's environment and configuration. But PHP

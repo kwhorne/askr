@@ -52,6 +52,8 @@ pub struct Report {
     /// older Landlock than [`LANDLOCK_ABI`] asks for. Still a restriction, just a
     /// narrower one, and worth knowing about.
     pub landlock_partial: bool,
+    /// The kernel's own Landlock ABI, 0 when it has none or nothing was asked of it.
+    pub kernel_abi: u8,
 }
 
 /// What `report` fails to deliver against `cfg` — `None` when the sandbox is whole.
@@ -82,6 +84,15 @@ pub fn shortfall(cfg: &SandboxConfig, report: &Report) -> Option<String> {
     }
 }
 
+/// Write rules enforced on a kernel that can't refuse truncating (Landlock before ABI 3):
+/// a file outside the write paths can still be emptied, though not written. Warned
+/// about, not refused, even when `required`: what `required` promises the workers is
+/// that no file can be written into the docroot, and that holds. Refusing would also
+/// stop workers that start today on Linux 6.1 (Debian 12) after an upgrade.
+pub fn truncate_unguarded(cfg: &SandboxConfig, report: &Report) -> bool {
+    !cfg.write_paths.is_empty() && report.landlock_abi.is_some() && report.kernel_abi < 3
+}
+
 /// Apply the sandbox and, when `required`, refuse to serve if it did not take.
 ///
 /// Exits rather than returns: this runs in a freshly forked worker before it accepts
@@ -91,6 +102,13 @@ pub fn shortfall(cfg: &SandboxConfig, report: &Report) -> Option<String> {
 pub fn apply_or_refuse(cfg: &SandboxConfig) -> Report {
     let report = apply(cfg);
     attest(&report);
+    if truncate_unguarded(cfg, &report) {
+        tracing::warn!(
+            kernel_abi = report.kernel_abi,
+            "landlock: this kernel can't refuse truncating a file outside sandbox_write \
+             (needs Landlock ABI 3, Linux 6.2): PHP can still empty a file it may not write"
+        );
+    }
     if cfg.required {
         if let Some(missing) = shortfall(cfg, &report) {
             tracing::error!(
@@ -132,6 +150,7 @@ pub fn apply(cfg: &SandboxConfig) -> Report {
     // Landlock is opt-in via write paths or hidden paths — a wrong allowlist would
     // break the app, so we only restrict the filesystem when the operator asks.
     if !cfg.write_paths.is_empty() || !cfg.hide.is_empty() {
+        report.kernel_abi = kernel_abi();
         match landlock_restrict(cfg) {
             Ok(Enforced::Fully) => {
                 report.landlock_abi = Some(LANDLOCK_ABI);
@@ -236,7 +255,7 @@ fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
         handled |= AccessFs::from_all(abi);
     }
     if read {
-        handled |= AccessFs::from_read(abi);
+        handled |= AccessFs::from_read(abi) | AccessFs::Refer;
     }
     // Explicit, not defaulted: the caller reads `RulesetStatus` to tell "enforced"
     // from "the kernel has no Landlock and the call succeeded anyway", and that only
@@ -248,6 +267,16 @@ fn landlock_restrict(cfg: &SandboxConfig) -> anyhow::Result<Enforced> {
 
     let readable = AccessFs::from_read(abi) & handled;
     if read {
+        // Moving or linking a file from one directory to another (Landlock's `Refer`) is
+        // denied by every ruleset unless granted: with only the hiding asked for, a PHP
+        // `link()` or a Rust `fs::rename` from /tmp into storage failed with EXDEV. Granted
+        // where reading is, so nothing moves into or out of what is hidden. With write
+        // rules too, the write paths carry it.
+        let readable = if write {
+            readable
+        } else {
+            readable | (handled & AccessFs::Refer)
+        };
         for p in readable_paths(&cfg.hide, &cfg.reallow) {
             ruleset = add_path(ruleset, &p, readable, abi)?;
         }
@@ -314,8 +343,53 @@ fn readable_paths(hide: &[PathBuf], reallow: &[PathBuf]) -> Vec<PathBuf> {
             }
         }
     }
-    out.extend(reallow.iter().cloned());
+    out.extend(reallowed(hide, reallow));
     out
+}
+
+/// The grants for `reallow`, the paths a process must read whatever is hidden. One that
+/// holds a hidden path is not granted whole, which would grant what is hidden under it
+/// — with a docroot of `/app`, the directory above it is `/`, and nothing was hidden at
+/// all. It is granted like any directory above a hidden path: everything in it but that.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn reallowed(hide: &[PathBuf], reallow: &[PathBuf]) -> Vec<PathBuf> {
+    let hidden: Vec<PathBuf> = hide.iter().filter_map(|p| hidden_at(p)).collect();
+    let mut out = Vec::new();
+    for r in reallow {
+        let real = r.canonicalize().unwrap_or_else(|_| r.clone());
+        if hidden.iter().any(|h| h.starts_with(&real)) {
+            out.extend(readable_except(&real, hide));
+        } else {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// The reallowed paths that hold a hidden one, for the startup log: what is in them is
+/// granted as it is when a process starts (see [`reallowed`]).
+pub fn reallow_holding_hidden(hide: &[PathBuf], reallow: &[PathBuf]) -> Vec<PathBuf> {
+    let hidden: Vec<PathBuf> = hide.iter().filter_map(|p| hidden_at(p)).collect();
+    reallow
+        .iter()
+        .filter(|r| {
+            let real = r.canonicalize().unwrap_or_else(|_| (*r).clone());
+            // `/` is walked anyway: everything but the hidden paths.
+            real.parent().is_some() && hidden.iter().any(|h| h.starts_with(&real))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Hidden paths under `/etc`. Landlock grants files, not names, so the files beside a
+/// hidden path, and beside each directory above it, are granted as they are when a
+/// process starts; one replaced later by a new file — `/etc/resolv.conf` written by
+/// NetworkManager, `/etc/hosts` — is a file that process cannot read until it restarts.
+pub fn hidden_under_etc(hide: &[PathBuf]) -> Vec<PathBuf> {
+    hide.iter()
+        .filter(|p| hidden_at(p).is_some_and(|h| h.starts_with("/etc")))
+        .cloned()
+        .collect()
 }
 
 /// The paths to grant so that everything under `root` is readable except `hide`.
@@ -384,7 +458,9 @@ fn walk_except(dir: &std::path::Path, hide: &[PathBuf], out: &mut Vec<PathBuf>) 
             }
             continue;
         }
-        out.push(p);
+        // The path just checked, not the name: a link swapped in between would
+        // otherwise be followed to wherever it leads now.
+        out.push(real);
     }
 }
 
@@ -527,6 +603,11 @@ pub struct ChildEnforcement {
     pub missing: Option<String>,
 }
 
+/// Truncating a file is a right of its own from Landlock ABI 3 on; before it, a process
+/// that may write nowhere can still empty any file its user may write.
+const TRUNCATE: &str = "sandbox_write is not whole: truncating files outside it needs \
+                        Landlock ABI 3 (Linux 6.2) to be refused";
+
 /// Judge `sb` against a kernel whose Landlock ABI is `kernel_abi` (0: none). Pure, so the
 /// policy is tested everywhere, not only where Landlock exists.
 pub fn child_enforcement(sb: &ChildSandbox, kernel_abi: u8) -> ChildEnforcement {
@@ -536,9 +617,15 @@ pub fn child_enforcement(sb: &ChildSandbox, kernel_abi: u8) -> ChildEnforcement 
     let mut missing: Vec<&str> = Vec::new();
     if kernel_abi == 0 {
         missing.push("landlock (this kernel has none, so nothing is restricted)");
-    } else if net && !net_ok {
-        missing
-            .push("sandbox_connect (restricting TCP connections needs Landlock ABI 4, Linux 6.7)");
+    } else {
+        if !sb.write.is_empty() && kernel_abi < 3 {
+            missing.push(TRUNCATE);
+        }
+        if net && !net_ok {
+            missing.push(
+                "sandbox_connect (restricting TCP connections needs Landlock ABI 4, Linux 6.7)",
+            );
+        }
     }
     let level = if kernel_abi == 0 || (!fs && !net_ok) {
         "none"
@@ -600,13 +687,19 @@ pub fn prepare_child(
     if write {
         ruleset = ruleset.handle_access(AccessFs::from_all(abi))?;
     } else if read {
-        ruleset = ruleset.handle_access(AccessFs::from_read(abi))?;
+        ruleset = ruleset.handle_access(AccessFs::from_read(abi) | AccessFs::Refer)?;
     }
     if !sb.connect.is_empty() {
         ruleset = ruleset.handle_access(AccessNet::ConnectTcp)?;
     }
     let mut created = ruleset.create()?;
-    let readable = AccessFs::from_read(abi);
+    // As for the workers: moving a file between directories it may read (see
+    // `landlock_restrict`), unless the write paths are what carry that.
+    let readable = if write {
+        AccessFs::from_read(abi)
+    } else {
+        AccessFs::from_read(abi) | AccessFs::Refer
+    };
     if read {
         let mut keep = vec![dir.to_path_buf()];
         if let Some(bin_dir) = dir.join(command).parent() {
@@ -732,6 +825,7 @@ mod tests {
                     seccomp: true,
                     landlock_abi: Some(6),
                     landlock_partial: false,
+                    kernel_abi: 6,
                 }
             ),
             None,
@@ -746,10 +840,29 @@ mod tests {
                     seccomp: true,
                     landlock_abi: Some(6),
                     landlock_partial: true,
+                    kernel_abi: 5,
                 }
             ),
             None
         );
+        // Before Landlock ABI 3 a file outside the write paths can still be truncated:
+        // warned about, but no file can be written into the docroot, so the workers
+        // still start (Debian 12's 6.1 among them).
+        let old = Report {
+            seccomp: true,
+            landlock_abi: Some(6),
+            landlock_partial: true,
+            kernel_abi: 2,
+        };
+        assert_eq!(shortfall(&full, &old), None);
+        assert!(truncate_unguarded(&full, &old));
+        assert!(!truncate_unguarded(
+            &full,
+            &Report {
+                kernel_abi: 3,
+                ..old.clone()
+            }
+        ));
 
         // Seccomp alone is the case the old code reported as a success.
         let missing = shortfall(
@@ -758,6 +871,7 @@ mod tests {
                 seccomp: true,
                 landlock_abi: None,
                 landlock_partial: false,
+                kernel_abi: 5,
             },
         )
         .expect("landlock missing must be a shortfall");
@@ -769,6 +883,7 @@ mod tests {
                 seccomp: false,
                 landlock_abi: Some(1),
                 landlock_partial: false,
+                kernel_abi: 5,
             },
         )
         .expect("seccomp missing must be a shortfall");
@@ -787,6 +902,7 @@ mod tests {
                 seccomp: true,
                 landlock_abi: None,
                 landlock_partial: false,
+                kernel_abi: 5,
             },
         )
         .expect("a required sandbox with no write paths is not a sandbox");
@@ -852,10 +968,11 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
+            // `data` is granted as where it leads, the path that was checked.
             [
-                "data",
                 "etc",
                 "home",
+                "home/alice",
                 "usr/bin",
                 "usr/lib/ok",
                 "usr/lib/secret"
@@ -869,6 +986,30 @@ mod tests {
             !got.iter().any(|g| key.starts_with(g)),
             "the key, once written, is inside something granted: {got:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A path the workers must read that holds a hidden one — `/` above a docroot of
+    /// `/app` — is granted around what is hidden, not whole.
+    #[test]
+    fn a_reallowed_directory_does_not_grant_what_is_hidden_in_it() {
+        let root = std::env::temp_dir().join(format!("askr-reallow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["app/public", "keys", "other"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let real = root.canonicalize().unwrap();
+        let hide = [root.join("keys")];
+        let got = reallowed(&hide, &[root.clone(), root.join("app")]);
+        assert!(
+            !got.iter().any(|g| real.join("keys").starts_with(g)),
+            "the hidden directory is inside a grant: {got:?}"
+        );
+        assert!(got.contains(&real.join("other")), "{got:?}");
+        assert!(got.contains(&root.join("app")), "{got:?}");
+        let holding = reallow_holding_hidden(&hide, std::slice::from_ref(&root));
+        assert_eq!(holding, std::slice::from_ref(&root));
+        assert!(reallow_holding_hidden(&hide, &[root.join("app")]).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -888,9 +1029,13 @@ mod tests {
         assert_eq!(e.level, "none");
         assert!(e.missing.is_some());
 
-        // Files only, on an older Landlock: narrower rights, nothing asked for missing.
-        let e = child_enforcement(&child(&["storage"], &[]), 2);
+        // Files only, on Linux 6.2 or later: narrower rights, nothing asked for missing.
+        let e = child_enforcement(&child(&["storage"], &[]), 3);
         assert_eq!((e.level, e.missing), ("partial", None));
+        // Before it, a file outside the write paths can still be truncated.
+        let e = child_enforcement(&child(&["storage"], &[]), 2);
+        assert_eq!(e.level, "partial");
+        assert!(e.missing.unwrap().contains("truncat"));
 
         let e = child_enforcement(&both, 0);
         assert_eq!(e.level, "none");
