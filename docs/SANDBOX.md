@@ -172,7 +172,12 @@ process's memory, notes it, and lets the call go on unchanged. Nothing is refuse
 nothing breaks. The Landlock rules (`sandbox_write`, `sandbox_hide`, `sandbox_connect`,
 the workers' and the applications') are off meanwhile, since what they refuse could not
 be seen; seccomp no-exec and the egress proxy's hidden key files stay as they are. The
-file is written every five seconds and when Askr stops.
+file is written every five seconds and when Askr stops, readable by its owner alone
+(`0600`): it names the application's paths, ports and addresses.
+
+A process that makes itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) closes its memory
+to the master, so what it opens and connects to can't be read. Its calls are counted
+instead, the log says so once per process, and the report says how many were missed.
 
 `askr sandbox-report` turns it into the configuration to start from:
 

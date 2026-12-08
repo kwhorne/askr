@@ -1101,12 +1101,6 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
 
     match tokio::time::timeout(route.timeout, st.client.request(out)).await {
         Ok(Ok(resp)) => {
-            count(|s| &s.forwarded);
-            // Every call, so a misuse can be traced after the fact. The path only: a
-            // query string may carry what the application put in it.
-            tracing::info!(route = %name, method = %method, path = %path,
-                status = resp.status().as_u16(), ms = started.elapsed().as_millis() as u64,
-                "egress: forwarded");
             let (mut parts, body) = resp.into_parts();
             let hop: Vec<HeaderName> = parts
                 .headers
@@ -1129,40 +1123,49 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<Body> {
                 parts.headers.remove(k);
             }
             let body = body.map_err(std::io::Error::other);
-            let Some(guard) = key.guard else {
-                return Response::from_parts(parts, body.boxed());
-            };
             // An API that answers with the key it was sent — an endpoint that echoes the
-            // request, an error message that quotes it — must not hand it to PHP.
-            if guard.scan_header_map(&parts.headers).is_some() {
-                count(|s| &s.failed);
-                tracing::error!(route = %name, path = %path,
-                    "egress: the API's answer carried the route's key in a header. Withheld");
-                return plain(
-                    StatusCode::BAD_GATEWAY,
-                    format!("askr egress: {name}: the answer carried the key; withheld"),
-                );
+            // request, an error message that quotes it — must not hand it to PHP. Judged
+            // before the call is counted, so a withheld answer is a failure only.
+            if let Some(guard) = &key.guard {
+                if guard.scan_header_map(&parts.headers).is_some() {
+                    count(|s| &s.failed);
+                    tracing::error!(route = %name, path = %path,
+                        "egress: the API's answer carried the route's key in a header. Withheld");
+                    return plain(
+                        StatusCode::BAD_GATEWAY,
+                        format!("askr egress: {name}: the answer carried the key; withheld"),
+                    );
+                }
+                if parts
+                    .headers
+                    .get(hyper::header::CONTENT_ENCODING)
+                    .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+                {
+                    count(|s| &s.failed);
+                    tracing::error!(route = %name, path = %path,
+                        "egress: the API compressed its answer though asked not to; it cannot \
+                         be searched for the key. Withheld");
+                    return plain(
+                        StatusCode::BAD_GATEWAY,
+                        format!("askr egress: {name}: a compressed answer; withheld"),
+                    );
+                }
             }
-            if parts
-                .headers
-                .get(hyper::header::CONTENT_ENCODING)
-                .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
-            {
-                count(|s| &s.failed);
-                tracing::error!(route = %name, path = %path,
-                    "egress: the API compressed its answer though asked not to; it cannot be \
-                     searched for the key. Withheld");
-                return plain(
-                    StatusCode::BAD_GATEWAY,
-                    format!("askr egress: {name}: a compressed answer; withheld"),
-                );
+            count(|s| &s.forwarded);
+            // Every call, so a misuse can be traced after the fact. The path only: a
+            // query string may carry what the application put in it.
+            tracing::info!(route = %name, method = %method, path = %path,
+                status = parts.status.as_u16(), ms = started.elapsed().as_millis() as u64,
+                "egress: forwarded");
+            match key.guard {
+                None => Response::from_parts(parts, body.boxed()),
+                Some(guard) => Response::from_parts(
+                    parts,
+                    crate::guard::GuardBody::new(body, guard, name.to_string(), path.clone())
+                        .reporting(key_in_answer)
+                        .boxed(),
+                ),
             }
-            Response::from_parts(
-                parts,
-                crate::guard::GuardBody::new(body, guard, name.to_string(), path.clone())
-                    .reporting(key_in_answer)
-                    .boxed(),
-            )
         }
         Ok(Err(e)) => {
             count(|s| &s.failed);

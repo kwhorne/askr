@@ -4255,9 +4255,21 @@ rate = 3
 
     // An answer that carries the key back is not PHP's to read: in a header it is a
     // 502, in the body the rest of the answer is withheld.
+    let counts = || {
+        let st: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+        let route = &st["egress"][0];
+        (
+            route["forwarded"].as_u64().unwrap(),
+            route["failed"].as_u64().unwrap(),
+        )
+    };
+    let before = counts();
     echo.auth.store(2, std::sync::atomic::Ordering::SeqCst);
     let r = via("/openai/v1/echo", &[]);
     assert_eq!(r.status, 502, "{}", r.body);
+    // A failure, and not a forwarded call as well.
+    let after = counts();
+    assert_eq!(after, (before.0, before.1 + 1), "forwarded, failed");
     assert!(!r.body.contains("sk-egress"), "{}", r.body);
     assert!(
         r.header("x-echo-authorization").is_none(),
@@ -6911,6 +6923,9 @@ listen = "127.0.0.1:{ADMIN}"
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&learned).unwrap()).unwrap();
     assert!(json["requests"].as_u64().unwrap() >= 3, "{json}");
+    // It names paths, ports and addresses: its owner's alone.
+    let mode = std::fs::metadata(&learned).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{mode:o}");
     drop((php_to, sidecar_to));
 }
 

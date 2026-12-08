@@ -53,6 +53,10 @@ pub struct Observed {
     /// Connections, by port.
     #[serde(with = "port_keys")]
     pub connects: BTreeMap<u16, Port>,
+    /// Calls whose path or address could not be read: the process had made itself
+    /// non-dumpable, so the master may not read its memory.
+    #[serde(default)]
+    pub unreadable: u64,
 }
 
 /// Ports as the JSON object's keys, which are strings: spelled out, because a flattened
@@ -203,7 +207,12 @@ impl Learned {
 impl Observed {
     /// Something was written at `path` (absolute): the directory it is in is noted.
     pub fn write(&mut self, path: &Path) {
-        if let Some(dir) = written(path) {
+        self.write_in(path.parent().unwrap_or(Path::new("/")));
+    }
+
+    /// Something was written in directory `dir` (absolute).
+    pub fn write_in(&mut self, dir: &Path) {
+        if !kernel_tree(dir) {
             *self
                 .writes
                 .entry(dir.to_string_lossy().into_owned())
@@ -245,9 +254,14 @@ impl AppLearned {
     /// Something was written at `path` (absolute): its directory, relative to the
     /// application's when inside it.
     pub fn write(&mut self, path: &Path) {
-        let Some(dir) = written(path) else {
+        self.write_in(path.parent().unwrap_or(Path::new("/")));
+    }
+
+    /// Something was written in directory `dir` (absolute).
+    pub fn write_in(&mut self, dir: &Path) {
+        if kernel_tree(dir) {
             return;
-        };
+        }
         // In the directory itself: `.`, all of it.
         let inside = self
             .dirs
@@ -267,15 +281,9 @@ impl AppLearned {
     }
 }
 
-/// The directory a write at `path` needs, or `None` for the kernel's own trees.
-fn written(path: &Path) -> Option<&Path> {
-    if ["/dev", "/proc", "/sys"]
-        .iter()
-        .any(|d| path.starts_with(d))
-    {
-        return None;
-    }
-    Some(path.parent().unwrap_or(Path::new("/")))
+/// The kernel's own trees, where a write needs no rule: `/dev`, `/proc`, `/sys`.
+fn kernel_tree(dir: &Path) -> bool {
+    ["/dev", "/proc", "/sys"].iter().any(|d| dir.starts_with(d))
 }
 
 /// `/tmp/a/b` → `/tmp`: a temporary file's name is new each time.
@@ -408,6 +416,15 @@ fn section(o: &mut String, s: &Suggestion, seen: &Observed, askr_ports: &[u16]) 
     let ports = s.connect.iter().map(u16::to_string).collect::<Vec<_>>();
     let _ = writeln!(o, "sandbox_connect = [{}]", ports.join(", "));
     let _ = writeln!(o, "sandbox_hide    = [{}]", quote(&s.hide));
+    if seen.unreadable > 0 {
+        let _ = writeln!(
+            o,
+            "\n# {} system calls could not be read: a process made itself non-dumpable\n\
+             # (prctl PR_SET_DUMPABLE), so the master may not read its memory. What it did is\n\
+             # missing from the lists below.",
+            seen.unreadable
+        );
+    }
 
     let _ = writeln!(
         o,
@@ -429,6 +446,14 @@ fn section(o: &mut String, s: &Suggestion, seen: &Observed, askr_ports: &[u16]) 
             o,
             "#   {port:>5} {:<7} {:>8}×  {addrs}{note}",
             p.kind, p.count
+        );
+    }
+    if seen.connects.get(&443).is_some_and(|p| p.kind != "udp") {
+        let _ = writeln!(
+            o,
+            "#   443: if these are calls to APIs that take a key, an [[egress.route]] can make\n\
+             #   them instead, with the key out of reach, and 443 can leave sandbox_connect\n\
+             #   (the proxy's own port is added for you). See docs/EGRESS.md."
         );
     }
     let _ = writeln!(o, "\n# Directories written in.");
@@ -575,14 +600,34 @@ mod watch {
             }
             l.clone()
         };
-        let tmp = file.with_extension("tmp");
+        // Beside it, with `.tmp` added: a learn file of its own named `*.tmp` stays apart.
+        let mut tmp = file.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
         let write = serde_json::to_vec_pretty(&snapshot)
             .map_err(std::io::Error::other)
-            .and_then(|json| std::fs::write(&tmp, json))
+            .and_then(|json| private_write(&tmp, &json))
             .and_then(|()| std::fs::rename(&tmp, file));
         if let Err(e) = write {
             tracing::warn!(error = %e, file = %file.display(), "sandbox learning: could not save");
         }
+    }
+
+    /// Write `bytes` to `path` for its owner alone: the file names the application's
+    /// paths, ports and addresses. Not through a link someone put in its place, and
+    /// owner-only even if a file was there already.
+    fn private_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)
     }
 
     fn now() -> u64 {
@@ -846,6 +891,7 @@ mod watch {
                 .insert(dir.clone());
         }
         let fd = listener.as_raw_fd();
+        let mut warned = false;
         loop {
             let mut pfd = libc::pollfd {
                 fd,
@@ -874,6 +920,13 @@ mod watch {
                 continue;
             }
             let seen = describe(&req);
+            if matches!(seen, Seen::Unreadable) && !warned {
+                warned = true;
+                tracing::warn!(pid = req.pid, app = ?app.as_ref().map(|(name, _)| name),
+                    "sandbox learning: this process made itself non-dumpable, so the master \
+                     may not read its memory: what it opens and connects to is not seen \
+                     (counted as unreadable in the report)");
+            }
             // The memory read above belongs to this call only if it is still waiting.
             let valid =
                 unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) } == 0;
@@ -899,12 +952,14 @@ mod watch {
             o.events += 1;
             match seen {
                 Seen::Write(p) => o.write(&p),
+                Seen::WriteIn(d) => o.write_in(&d),
                 Seen::Writes(a, b) => {
                     o.write(&a);
                     o.write(&b);
                 }
                 Seen::Read(p) => o.read(&p),
                 Seen::Connect(port, kind, addr) => o.connect(port, kind, addr),
+                Seen::Unreadable => o.unreadable += 1,
                 Seen::Nothing => {}
             }
             return;
@@ -913,26 +968,46 @@ mod watch {
         a.seen.events += 1;
         match seen {
             Seen::Write(p) => a.write(&p),
+            Seen::WriteIn(d) => a.write_in(&d),
             Seen::Writes(x, y) => {
                 a.write(&x);
                 a.write(&y);
             }
             Seen::Read(p) => a.seen.read(&p),
             Seen::Connect(port, kind, addr) => a.seen.connect(port, kind, addr),
+            Seen::Unreadable => a.seen.unreadable += 1,
             Seen::Nothing => {}
         }
     }
 
     enum Seen {
         Write(PathBuf),
+        /// A file with no name yet made in this directory (`O_TMPFILE`).
+        WriteIn(PathBuf),
         Writes(PathBuf, PathBuf),
         Read(PathBuf),
         /// Port, `tcp`/`udp`/`unknown`, address.
         Connect(u16, &'static str, String),
+        /// The process's memory can't be read, so neither can what it asked for.
+        Unreadable,
         Nothing,
     }
 
+    /// What a call asked for; [`Seen::Unreadable`] when it could not be read because
+    /// the process's memory is closed to the master.
     fn describe(req: &libc::seccomp_notif) -> Seen {
+        match what(req) {
+            Seen::Nothing if unreadable(req.pid as i32) => Seen::Unreadable,
+            seen => seen,
+        }
+    }
+
+    /// A process that made itself non-dumpable: its memory is closed to the master.
+    fn unreadable(pid: i32) -> bool {
+        matches!(mem(pid), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+
+    fn what(req: &libc::seccomp_notif) -> Seen {
         let pid = req.pid as i32;
         let a = req.data.args;
         let nr = req.data.nr as libc::c_long;
@@ -941,7 +1016,10 @@ mod watch {
             Some(resolve(&base(pid, dirfd as i32), Path::new(&p)))
         };
         let cwd = libc::AT_FDCWD as u32 as u64;
+        // `O_TMPFILE` names the directory the file is made in, not the file.
+        let tmpfile = libc::O_TMPFILE as u64;
         let opened = |p: Option<PathBuf>, flags: u64| match p {
+            Some(p) if flags & tmpfile == tmpfile => Seen::WriteIn(p),
             Some(p) if writes(flags) => Seen::Write(p),
             Some(p) => Seen::Read(p),
             None => Seen::Nothing,
@@ -1031,13 +1109,13 @@ mod watch {
         }
     }
 
-    fn mem(pid: i32) -> Option<std::fs::File> {
-        std::fs::File::open(format!("/proc/{pid}/mem")).ok()
+    fn mem(pid: i32) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(format!("/proc/{pid}/mem"))
     }
 
     fn read(pid: i32, addr: u64, len: usize) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        let n = mem(pid)?.read_at(&mut buf, addr).ok()?;
+        let n = mem(pid).ok()?.read_at(&mut buf, addr).ok()?;
         buf.truncate(n);
         Some(buf)
     }
@@ -1045,7 +1123,7 @@ mod watch {
     /// A NUL-terminated string, read a page at most at a time so the end of a mapping
     /// doesn't fail the read.
     fn read_cstr(pid: i32, addr: u64) -> Option<String> {
-        let f = mem(pid)?;
+        let f = mem(pid).ok()?;
         let mut out = Vec::new();
         let mut at = addr;
         while out.len() < 4096 {
@@ -1087,6 +1165,61 @@ mod watch {
             assert_eq!(super::kind(tid, -1), "unknown");
         }
 
+        /// A process that makes itself non-dumpable can't have its memory read: its calls
+        /// are counted as unreadable, not dropped without a word. Skipped where the test
+        /// may read any process's memory anyway (CAP_SYS_PTRACE).
+        #[test]
+        fn a_process_closed_to_the_master_is_counted_not_lost() {
+            let caps = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let eff = caps
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+                .unwrap_or(0);
+            // CAP_SYS_PTRACE, from linux/capability.h; libc doesn't name it.
+            const CAP_SYS_PTRACE: u32 = 19;
+            if eff & (1 << CAP_SYS_PTRACE) != 0 {
+                eprintln!("skipped: CAP_SYS_PTRACE reads a non-dumpable process anyway");
+                return;
+            }
+            let mut fds = [0; 2];
+            assert_eq!(
+                unsafe {
+                    libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr())
+                },
+                0
+            );
+            let exec = super::Exec {
+                prog: super::program(),
+                label: Vec::new(),
+            };
+            let path = c"/dev/null";
+            // SAFETY: the child makes raw syscalls only and leaves with _exit.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    if exec.enter_on(fds[1]).is_err() {
+                        libc::_exit(10);
+                    }
+                    libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                    libc::open(path.as_ptr(), libc::O_RDONLY);
+                    libc::_exit(0);
+                }
+            }
+            let (_, listener, app) = super::receive(fds[0]).unwrap();
+            let learned = std::sync::Arc::new(std::sync::Mutex::new(super::Learned::default()));
+            let l = learned.clone();
+            let t = std::thread::spawn(move || super::serve(listener, l, app));
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            t.join().unwrap();
+            assert_eq!(libc::WEXITSTATUS(status), 0, "10: not installed");
+            let l = learned.lock().unwrap();
+            assert!(l.workers.unreadable >= 1, "{:?}", l.workers);
+            assert!(super::super::render(&l).contains("could not be read"));
+        }
+
         /// The filter hands a watched call to the listener and lets the rest through, and
         /// what the master sees is what the process asked for — here for an application's
         /// process, entered as between fork and exec, so a write inside it is noted
@@ -1101,8 +1234,9 @@ mod watch {
                 0
             );
             let dir = std::env::temp_dir().join(format!("askr-learn-{}", std::process::id()));
-            std::fs::create_dir_all(dir.join("storage")).unwrap();
+            std::fs::create_dir_all(dir.join("storage/tmp")).unwrap();
             let file = std::ffi::CString::new(dir.join("storage/w").to_str().unwrap()).unwrap();
+            let tmp = std::ffi::CString::new(dir.join("storage/tmp").to_str().unwrap()).unwrap();
             let mut label = b"shop".to_vec();
             label.push(0);
             label.extend_from_slice(dir.to_str().unwrap().as_bytes());
@@ -1119,6 +1253,8 @@ mod watch {
                         libc::_exit(10);
                     }
                     let w = libc::open(file.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o600);
+                    // Whether this filesystem has O_TMPFILE or not, the call is seen.
+                    libc::open(tmp.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o600);
                     libc::_exit(if w >= 0 { 0 } else { 11 });
                 }
             }
@@ -1143,6 +1279,8 @@ mod watch {
             let l = learned.lock().unwrap();
             let shop = &l.apps["shop"];
             assert!(shop.seen.writes.contains_key("storage"), "{shop:?}");
+            // O_TMPFILE names the directory itself, not a file in it.
+            assert!(shop.seen.writes.contains_key("storage/tmp"), "{shop:?}");
             assert!(l.workers.writes.is_empty(), "{:?}", l.workers);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1304,6 +1442,26 @@ mod tests {
         );
         let back: Learned = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(back, l);
+    }
+
+    /// The report says when calls could not be read, and points calls to 443 at the
+    /// egress proxy.
+    #[test]
+    fn the_report_says_what_it_could_not_see_and_where_443_could_go() {
+        let mut l = learned();
+        l.workers.connect(443, "tcp", "1.2.3.4".into());
+        l.workers.unreadable = 7;
+        l.workers.write_in(Path::new("/srv/blog/storage/tmp"));
+        l.workers.write_in(Path::new("/proc/self"));
+        assert_eq!(
+            l.workers.writes.keys().collect::<Vec<_>>(),
+            ["/srv/blog/storage/tmp"]
+        );
+        let text = render(&l);
+        assert!(text.contains("7 system calls could not be read"), "{text}");
+        assert!(text.contains("[[egress.route]]"), "{text}");
+        let quiet = render(&learned());
+        assert!(!quiet.contains("could not be read") && !quiet.contains("egress"));
     }
 
     /// A file 1.12.0 wrote, before applications were watched, still reads.

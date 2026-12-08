@@ -188,7 +188,8 @@ Http::withOptions(['curl' => [CURLOPT_UNIX_SOCKET_PATH => '/run/askr/egress.sock
   logged and the proxy goes on.
 
 `GET /api/status` lists each route under `egress[]`: `forwarded` (the API answered,
-whatever the status), `failed` (it didn't), `refused` (no key, or a method or path the
+whatever the status, and PHP got the answer), `failed` (it didn't answer, or its answer
+was withheld for carrying the key or being compressed), `refused` (no key, or a method or path the
 route doesn't allow), `limited` (over `rate`), and `secret`: `loaded`, `missing` or
 `pending`.
 
