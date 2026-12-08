@@ -20,12 +20,13 @@
 //!   nothing, so it is retried — on the next target, then with backoff — for up to
 //!   `upstream_retry` seconds, for every method. An application that stops accepting on
 //!   SIGTERM and is restarted by its supervisor is then a pause, not a burst of 502s.
-//!   The request body is read in full first (up to `max_body_size`, as nginx buffers by
-//!   default) so that it can be sent again.
+//!   A request body up to 64 KiB is read in full first so that it can be sent again;
+//!   a larger one streams once a connection is open, never held in memory whole.
 //! - **Streaming responses stream.** Server-sent events and other bodies without a known
 //!   length are passed through frame by frame, never buffered, never compressed.
-//! - **Compression** of a response with a known, modest length that the application did
-//!   not compress itself.
+//! - **Compression** of a response of known length that the application did not
+//!   compress itself: a small one in one piece, a larger one as it streams, so neither
+//!   its first byte nor the worker's other connections wait for all of it.
 
 use std::error::Error as StdError;
 use std::net::SocketAddr;
@@ -45,9 +46,11 @@ use super::{full, peer_is_trusted, text, Cidr, ResBody};
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
-/// The longest response body buffered in order to compress it. Anything larger, or of
-/// unknown length, streams through as the upstream sent it.
-const COMPRESS_MAX: u64 = 8 * 1024 * 1024;
+/// Response bodies up to this size are compressed in one piece, which takes a
+/// millisecond or two; larger ones as they stream, a slice at a time. Not lower: an
+/// encoder that streams holds its state (1.5 MB for brotli) until the body is done,
+/// where one that compresses whole holds it for the millisecond that takes.
+const COMPRESS_WHOLE: u64 = 256 * 1024;
 
 /// The longest pause between two rounds of retries while the upstream refuses.
 const BACKOFF_MAX: Duration = Duration::from_millis(500);
@@ -101,6 +104,9 @@ pub struct Upstream {
     /// Built on first use, in the process that serves: a worker forked from the master
     /// starts with an empty pool, never one holding the master's sockets.
     client: OnceLock<HttpClient>,
+    /// The pool for requests that can't be sent twice, which keeps an idle connection
+    /// for only [`POOL_IDLE_UNSAFE`].
+    client_unsafe: OnceLock<HttpClient>,
 }
 
 impl std::fmt::Debug for Upstream {
@@ -137,6 +143,7 @@ impl Upstream {
             timeout: Duration::from_secs(timeout_secs),
             retry: Duration::from_secs(retry_secs),
             client: OnceLock::new(),
+            client_unsafe: OnceLock::new(),
         })
     }
 
@@ -158,6 +165,7 @@ impl Upstream {
             timeout: Duration::from_secs(timeout_secs),
             retry: Duration::from_secs(retry_secs),
             client: OnceLock::new(),
+            client_unsafe: OnceLock::new(),
         })
     }
 
@@ -184,13 +192,24 @@ impl Upstream {
         }
     }
 
-    fn client(&self) -> &HttpClient {
-        self.client.get_or_init(|| {
+    /// The pool for a request: `idempotent` ones may go over any connection the pool
+    /// kept, since they are sent again if it turns out to be closed. The others can't
+    /// be, so they get one that has been idle no longer than an application is likely
+    /// to keep it: one that closes idle connections after a few seconds (gunicorn,
+    /// Node, uvicorn) could close it just as the request is written, and the request
+    /// would be a 502.
+    fn client(&self, idempotent: bool) -> &HttpClient {
+        let (cell, idle) = if idempotent {
+            (&self.client, POOL_IDLE)
+        } else {
+            (&self.client_unsafe, POOL_IDLE_UNSAFE)
+        };
+        cell.get_or_init(|| {
             let mut connector = HttpConnector::new();
             connector.set_nodelay(true);
-            connector.set_connect_timeout(Some(Duration::from_secs(3)));
+            connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
             Client::builder(TokioExecutor::new())
-                .pool_idle_timeout(Duration::from_secs(30))
+                .pool_idle_timeout(idle)
                 .build(connector)
         })
     }
@@ -258,16 +277,6 @@ where
             );
         }
     }
-    let body = match Limited::new(body, ctx.max_body_size).collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return text(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "askr: request body too large",
-            )
-        }
-    };
-
     let headers = request_headers(&parts.headers, ctx);
     let path_and_query = parts
         .uri
@@ -276,11 +285,36 @@ where
         .to_string();
     let head_request = parts.method == Method::HEAD;
 
-    let client = up.client();
+    let body = match start_body(body, &parts.headers, ctx.max_body_size).await {
+        Ok(Start::Whole(bytes)) => bytes,
+        Ok(Start::Large(body)) => {
+            let request = Request::builder()
+                .method(parts.method.clone())
+                .uri(path_and_query.as_str())
+                .version(Version::HTTP_11);
+            return streamed(
+                request,
+                headers,
+                body,
+                up,
+                ctx,
+                (head_request, parts.uri.path()),
+            )
+            .await;
+        }
+        Err(()) => {
+            return text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "askr: request body too large",
+            )
+        }
+    };
+
+    let idempotent = parts.method.is_idempotent();
+    let client = up.client(idempotent);
     let deadline = Instant::now() + up.retry;
     let mut backoff = Duration::from_millis(25);
     let mut refused = None;
-    let idempotent = parts.method.is_idempotent();
     let mut resent = false;
     loop {
         // Read afresh on every pass: a managed application can move to another port
@@ -366,6 +400,265 @@ where
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
 }
+
+/// Request bodies up to this size are read whole before they are forwarded, so that a
+/// request can be sent again to an application that is restarting. A larger one streams
+/// to the application as it arrives: neither held in memory nor waited for.
+const BUFFER_BODY: usize = 64 * 1024;
+
+/// A request body, read far enough to know which way it goes.
+enum Start<B> {
+    Whole(Bytes),
+    Large(Upload<B>),
+}
+
+/// Read the body whole if it is small; otherwise what has been read so far and the
+/// rest, to stream. `Err` for a body over `max`.
+async fn start_body<B>(mut body: B, headers: &HeaderMap, max: usize) -> Result<Start<B>, ()>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > BUFFER_BODY) {
+        return Ok(Start::Large(Upload::new(Bytes::new(), body, max)));
+    }
+    let mut read = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return Err(());
+        };
+        if let Ok(data) = frame.into_data() {
+            read.extend_from_slice(&data);
+            if read.len() > max {
+                return Err(());
+            }
+            if read.len() > BUFFER_BODY {
+                return Ok(Start::Large(Upload::new(read.freeze(), body, max)));
+            }
+        }
+    }
+    Ok(Start::Whole(read.freeze()))
+}
+
+/// A request body on its way to the application: what was read before, then the rest as
+/// it arrives, refused past `max` bytes. Says when it is all sent.
+struct Upload<B> {
+    first: Option<Bytes>,
+    inner: B,
+    sent: usize,
+    max: usize,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// The error an [`Upload`] ends with past `max_body_size`, told apart from a client that
+/// went away.
+#[derive(Debug)]
+struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request body too large")
+    }
+}
+
+impl StdError for TooLarge {}
+
+impl<B> Upload<B> {
+    fn new(first: Bytes, inner: B, max: usize) -> Self {
+        Upload {
+            sent: first.len(),
+            first: (!first.is_empty()).then_some(first),
+            inner,
+            max,
+            done: None,
+        }
+    }
+}
+
+impl<B> hyper::body::Body for Upload<B>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    type Data = Bytes;
+    type Error = Box<dyn StdError + Send + Sync>;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        use std::task::Poll;
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(first))));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(d) = frame.data_ref() {
+                    self.sent += d.len();
+                    if self.sent > self.max {
+                        return Poll::Ready(Some(Err(Box::new(TooLarge))));
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(None) => {
+                if let Some(done) = self.done.take() {
+                    let _ = done.send(());
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Forward a request whose body streams. It can't be sent twice, so it goes only once a
+/// connection is open: while the application refuses connections (a restart), Askr
+/// waits and retries for `upstream_retry` as for any request, on a connection of its own
+/// rather than one from the pool, which could turn out to be closed. `upstream_timeout`
+/// counts from the end of the body, as it does when the body is read first.
+async fn streamed<B>(
+    request: hyper::http::request::Builder,
+    headers: HeaderMap,
+    mut body: Upload<B>,
+    up: &Upstream,
+    ctx: &Ctx<'_>,
+    (head_request, path): (bool, &str),
+) -> Response<ResBody>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    let deadline = Instant::now() + up.retry;
+    let mut backoff = Duration::from_millis(25);
+    let mut refused: Option<(String, std::io::Error)> = None;
+    let (target, stream) = 'connect: loop {
+        let targets = up.current();
+        let n = targets.len();
+        let first = up.next.fetch_add(1, Ordering::Relaxed);
+        for i in 0..n {
+            let target = &targets[(first + i) % n];
+            match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                tokio::net::TcpStream::connect(target.as_str()),
+            )
+            .await
+            {
+                Ok(Ok(s)) => break 'connect (target.clone(), s),
+                Ok(Err(e)) => refused = Some((target.clone(), e)),
+                Err(_) => {
+                    refused = Some((
+                        target.clone(),
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+                    ))
+                }
+            }
+        }
+        if Instant::now() + backoff > deadline {
+            note_error();
+            return match refused {
+                None => text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!("askr: {} is not serving", up.describe()),
+                ),
+                Some((target, e)) => {
+                    tracing::warn!(%target, error = %e, retry = ?up.retry, "upstream unreachable");
+                    text(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("askr: upstream {target} unreachable: {e}"),
+                    )
+                }
+            };
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    };
+    let _ = stream.set_nodelay(true);
+    let (mut sender, conn) =
+        match hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await {
+            Ok(c) => c,
+            Err(e) => {
+                note_error();
+                return text(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("askr: upstream {target} failed: {}", error_chain(&e)),
+                );
+            }
+        };
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!(error = %e, "upstream connection for a streamed request");
+        }
+    });
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    body.done = Some(done_tx);
+    let mut request = request;
+    if let Some(h) = request.headers_mut() {
+        *h = headers;
+    }
+    let Ok(request) = request.body(body) else {
+        return text(StatusCode::BAD_REQUEST, "askr: request cannot be forwarded");
+    };
+    let send = sender.send_request(request);
+    let timer = async {
+        // A body that never ends (the client went away) fails the send first.
+        let _ = done_rx.await;
+        tokio::time::sleep(up.timeout).await;
+    };
+    tokio::select! {
+        r = send => match r {
+            Ok(resp) => response(resp, head_request, ctx.accept_encoding, (ctx.authority, path)).await,
+            Err(e) if chain_has::<TooLarge>(&e) => text(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "askr: request body too large",
+            ),
+            Err(e) => {
+                tracing::warn!(%target, error = %e, "upstream request failed");
+                note_error();
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("askr: upstream {target} failed: {}", error_chain(&e)),
+                )
+            }
+        },
+        _ = timer => {
+            tracing::warn!(%target, timeout = ?up.timeout, "upstream timed out");
+            note_error();
+            text(
+                StatusCode::GATEWAY_TIMEOUT,
+                &format!(
+                    "askr: upstream {target} did not answer within {}s",
+                    up.timeout.as_secs()
+                ),
+            )
+        }
+    }
+}
+
+/// Is a `T` anywhere in `e`'s chain of sources?
+fn chain_has<T: StdError + 'static>(e: &(dyn StdError + 'static)) -> bool {
+    let mut cur = Some(e);
+    while let Some(c) = cur {
+        if c.is::<T>() {
+            return true;
+        }
+        cur = c.source();
+    }
+    false
+}
+
+/// How long the pool keeps an idle connection to the application.
+const POOL_IDLE: Duration = Duration::from_secs(30);
+/// …for a request that can't be sent twice (a `POST`): below the 2 seconds gunicorn
+/// keeps one, the shortest of the common servers.
+const POOL_IDLE_UNSAFE: Duration = Duration::from_millis(1500);
+
+/// How long to wait for the application to accept a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn note_error() {
     if let Some(m) = crate::metrics::Metrics::get() {
@@ -512,19 +805,13 @@ async fn response(
         }
         g => g,
     };
-    let compress_len = compress_candidate(&parts, head_request, accept_encoding);
+    let compress = compress_candidate(&parts, head_request, accept_encoding);
     // A body of known, modest size is read whole when the guard is on, so a secret in it
-    // becomes a 500 rather than a 200 cut off midway.
-    let guard_len = guard
-        .and(guard_candidate(&parts, head_request))
-        .filter(|_| compress_len.is_none());
-    if let Some(len) = compress_len.or(guard_len) {
-        let content_type = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+    // becomes a 500 rather than a 200 cut off midway. So is a small one to compress: in
+    // one piece, and sent compressed only if that made it smaller.
+    let guard_len = guard.and(guard_candidate(&parts, head_request));
+    let small = compress.filter(|&(_, len)| len <= COMPRESS_WHOLE);
+    if let Some(len) = guard_len.or(small.map(|(_, len)| len)) {
         let bytes = match Limited::new(body, len as usize).collect().await {
             Ok(c) => c.to_bytes(),
             Err(e) => {
@@ -539,37 +826,52 @@ async fn response(
             crate::guard::report(&hit, host, path, false);
             return super::withheld();
         }
-        if compress_len.is_none() {
+        let Some((enc, _)) = compress else {
             return Response::from_parts(parts, full(bytes));
+        };
+        if bytes.len() > COMPRESS_WHOLE as usize {
+            compressed(&mut parts.headers, enc);
+            let body =
+                crate::compress::CompressBody::new(Full::new(bytes).map_err(|n| match n {}), enc);
+            return Response::from_parts(parts, body.boxed());
         }
-        if let Some((enc, compressed)) =
-            crate::compress::maybe(&bytes, &content_type, accept_encoding)
+        if let Some(out) = crate::compress::compress(&bytes, enc).filter(|c| c.len() < bytes.len())
         {
-            parts.headers.remove(header::CONTENT_LENGTH);
-            parts.headers.insert(
-                header::CONTENT_ENCODING,
-                HeaderValue::from_static(enc.header()),
-            );
-            parts
-                .headers
-                .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-            weaken_etag(&mut parts.headers);
-            return Response::from_parts(parts, full(Bytes::from(compressed)));
+            compressed(&mut parts.headers, enc);
+            return Response::from_parts(parts, full(Bytes::from(out)));
         }
         return Response::from_parts(parts, full(bytes));
     }
 
     let body = body.map_err(std::io::Error::other).boxed();
-    let Some(g) = guard else {
-        return Response::from_parts(parts, body);
+    let body = match guard {
+        Some(g) => {
+            crate::guard::GuardBody::new(body, g, host.to_string(), path.to_string()).boxed()
+        }
+        None => body,
     };
-    let body = crate::guard::GuardBody::new(body, g, host.to_string(), path.to_string());
-    Response::from_parts(parts, body.boxed())
+    // Larger: compressed as it streams, a slice at a time.
+    match compress {
+        Some((enc, _)) => {
+            compressed(&mut parts.headers, enc);
+            Response::from_parts(parts, crate::compress::CompressBody::new(body, enc).boxed())
+        }
+        None => Response::from_parts(parts, body),
+    }
 }
 
-/// The body length to buffer for compression, when this response may be compressed: a
-/// compressible type the upstream left uncompressed, of a known length small enough to
-/// hold, never an event stream, and a client that accepts an encoding we speak.
+/// The headers of a response Askr compresses: its length is no longer known, and its
+/// validator is no longer byte-for-byte.
+fn compressed(headers: &mut HeaderMap, enc: crate::compress::Encoding) {
+    headers.remove(header::CONTENT_LENGTH);
+    headers.insert(
+        header::CONTENT_ENCODING,
+        HeaderValue::from_static(enc.header()),
+    );
+    headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    weaken_etag(headers);
+}
+
 /// The body length to read whole for the output guard: a known length up to
 /// [`GUARD_BUFFER`], and not an event stream, which is meant to arrive as it is written.
 fn guard_candidate(parts: &hyper::http::response::Parts, head_request: bool) -> Option<u64> {
@@ -597,11 +899,15 @@ fn guard_candidate(parts: &hyper::http::response::Parts, head_request: bool) -> 
 /// Bodies up to this size are read whole when the output guard is on.
 const GUARD_BUFFER: u64 = 1 << 20;
 
+/// The encoding and length, when this response may be compressed: a compressible type
+/// the upstream left uncompressed, of a known length worth compressing, never an event
+/// stream, and a client that accepts an encoding we speak. A body of unknown length is
+/// left as it is: it may be a stream meant to arrive as it is written.
 fn compress_candidate(
     parts: &hyper::http::response::Parts,
     head_request: bool,
     accept_encoding: &str,
-) -> Option<u64> {
+) -> Option<(crate::compress::Encoding, u64)> {
     if head_request
         || parts.status == StatusCode::NO_CONTENT
         || parts.status == StatusCode::NOT_MODIFIED
@@ -627,7 +933,7 @@ fn compress_candidate(
     {
         return None;
     }
-    crate::compress::negotiate(accept_encoding)?;
+    let enc = crate::compress::negotiate(accept_encoding)?;
     let len: u64 = parts
         .headers
         .get(header::CONTENT_LENGTH)?
@@ -635,7 +941,7 @@ fn compress_candidate(
         .ok()?
         .parse()
         .ok()?;
-    (len <= COMPRESS_MAX).then_some(len)
+    (len >= crate::compress::MIN_SIZE as u64).then_some((enc, len))
 }
 
 /// A compressed body is a different representation, so a strong validator for the
@@ -795,7 +1101,11 @@ mod tests {
     #[test]
     fn only_known_length_uncompressed_text_is_compressed() {
         let html = [("content-type", "text/html"), ("content-length", "5000")];
-        assert_eq!(compress_candidate(&parts(&html), false, "gzip"), Some(5000));
+        use crate::compress::Encoding;
+        assert_eq!(
+            compress_candidate(&parts(&html), false, "gzip"),
+            Some((Encoding::Gzip, 5000))
+        );
         assert_eq!(
             compress_candidate(&parts(&html), true, "gzip"),
             None,
@@ -828,11 +1138,79 @@ mod tests {
             compress_candidate(&parts(&no_transform), false, "gzip"),
             None
         );
+        // Too small to be worth it; and no size too large, since a large body is
+        // compressed as it streams rather than held.
+        let tiny = [("content-type", "text/html"), ("content-length", "100")];
+        assert_eq!(compress_candidate(&parts(&tiny), false, "gzip"), None);
         let huge = [
             ("content-type", "text/html"),
             ("content-length", "999999999"),
         ];
-        assert_eq!(compress_candidate(&parts(&huge), false, "gzip"), None);
+        assert_eq!(
+            compress_candidate(&parts(&huge), false, "br"),
+            Some((Encoding::Br, 999_999_999))
+        );
+    }
+
+    /// A body of unknown length, in parts.
+    struct Chunks(std::collections::VecDeque<Bytes>);
+
+    impl hyper::body::Body for Chunks {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front().map(|b| Ok(hyper::body::Frame::data(b))))
+        }
+    }
+
+    /// A small body is read whole, so it can be sent again; a large one is not read at
+    /// all before it streams when its length says so, and only its start when it
+    /// doesn't. Past the limit it is refused while it streams.
+    #[test]
+    fn a_large_request_body_streams_and_a_small_one_is_held() {
+        use http_body_util::BodyExt as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let body = |n: usize| Full::new(Bytes::from(vec![b'x'; n]));
+        let declared = |n: usize| map(&[("content-length", &n.to_string())]);
+        rt.block_on(async {
+            let Ok(Start::Whole(b)) = start_body(body(1000), &declared(1000), 1 << 20).await else {
+                panic!("a small body is held")
+            };
+            assert_eq!(b.len(), 1000);
+
+            let Ok(Start::Large(u)) = start_body(body(200_000), &declared(200_000), 1 << 20).await
+            else {
+                panic!("a large declared body streams")
+            };
+            assert!(u.first.is_none(), "nothing was read ahead of it");
+            let all = u.collect().await.unwrap().to_bytes();
+            assert_eq!(all.len(), 200_000);
+
+            // No length: read until it is clearly large, then the rest streams after
+            // what was read.
+            let stream = || Chunks((0..10).map(|_| Bytes::from(vec![b'y'; 20_000])).collect());
+            let Ok(Start::Large(u)) = start_body(stream(), &HeaderMap::new(), 1 << 20).await else {
+                panic!("a large chunked body streams")
+            };
+            assert!(u
+                .first
+                .as_ref()
+                .is_some_and(|f| f.len() <= BUFFER_BODY + 20_000));
+            assert_eq!(u.collect().await.unwrap().to_bytes().len(), 200_000);
+
+            // Over the limit while it streams.
+            let Ok(Start::Large(u)) = start_body(stream(), &HeaderMap::new(), 150_000).await else {
+                panic!("streams until the limit")
+            };
+            let e = u.collect().await.unwrap_err();
+            assert!(chain_has::<TooLarge>(e.as_ref()), "{e}");
+            assert!(start_body(body(2000), &declared(2000), 1000).await.is_err());
+        });
     }
 
     #[test]

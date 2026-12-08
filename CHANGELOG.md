@@ -67,7 +67,42 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   logged; `/api/status` counts each route under `egress`. See
   [docs/EGRESS.md](docs/EGRESS.md).
 
+### Changed
+
+- **Faster in front of an application that is its own HTTP server** (`upstream`,
+  `[site.app]`, Laravel Rust). Measured on Linux with two workers in front of a minimal
+  hyper server:
+  - **No thread switch to look for a static file.** The stat for `try_files` was handed
+    to tokio's blocking pool on every request, though it almost never finds a file
+    in front of an application: two thread switches per request. It is now made on the
+    request's thread, as nginx does. Small JSON responses: about 140k → 160–190k
+    requests a second, 0.21 → 0.18 ms median.
+  - **Large responses are compressed as they stream**, 64 KiB at a time, instead of
+    read whole (up to 8 MiB) and compressed in one go on the I/O thread. The first byte
+    of a 4 MB JSON response leaves after 5 ms instead of 34, and small requests on the
+    same worker no longer wait behind it. There is no size limit any more: any known
+    length from 1 KiB up is compressed. Bodies up to 256 KiB are still compressed in one
+    piece, and only if that makes them smaller.
+  - **Large request bodies stream to the application** once a connection to it is open,
+    instead of being read whole into memory first. Up to 64 KiB is still read whole so
+    it can be sent again during a restart; a larger body waits for the application to
+    accept a connection, then goes once. `max_body_size` applies as before, with or
+    without a declared length, and `upstream_timeout` counts from the end of the body.
+    16 uploads of 8 MB at once: a worker's peak memory 170–190 MB → 36 MB.
+
 ### Fixed
+
+- **Streamed responses stalled on Nagle's algorithm.** Askr didn't set `TCP_NODELAY` on
+  client connections, so every part after the first of a response written in parts —
+  server-sent events, a streamed PHP or application response, a body compressed as it
+  streams — could wait up to 40 ms for the client's delayed ACK. It is set now, and on
+  the egress proxy's connections too, where a streamed completion has the same shape.
+- **A `POST` to an application could be a `502` after a quiet moment.** A server that
+  closes idle keep-alive connections (gunicorn after 2 s, Node and uvicorn after 5 s)
+  could close the pooled connection just as Askr wrote a request to it, and a `POST`
+  can't be sent again. Requests that can't be repeated now use only a connection idle
+  for less than 1.5 s, and open a new one otherwise; in a test against a server with a
+  2 s keep-alive, 1 `POST` in 60 failed before and none after.
 
 - **A stop during startup left workers running.** The master took over SIGTERM and
   SIGINT only after it had forked its workers, so a stop in that moment (`systemctl

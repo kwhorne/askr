@@ -595,6 +595,10 @@ async fn drained(drain: &mut tokio::sync::watch::Receiver<bool>) {
 /// Handle one connection: optionally TLS-terminate, then serve HTTP/1.1 or
 /// HTTP/2 (auto-negotiated) until the connection closes.
 async fn serve_conn(stream: tokio::net::TcpStream, rt: Arc<Runtime>, peer: SocketAddr) {
+    // Without it, a response written in parts — a stream, SSE, a compressed body sent as
+    // it is ready — waits on Nagle's algorithm and the client's delayed ACK: up to 40 ms
+    // on every part after the first. hyper already writes each part whole.
+    let _ = stream.set_nodelay(true);
     if let Some(acceptor) = rt.tls.clone() {
         // Bound the handshake so a slow/malicious client can't hold a slot open.
         let handshake_to = Duration::from_secs(rt.config.tls_handshake_timeout);
@@ -834,13 +838,19 @@ where
         return Ok(sse_response(req.uri().query(), &rt));
     }
 
-    // try_files: serve an existing static file directly (async stat, no blocking
-    // syscall on the async path). Sources and dotfiles are never served as static
-    // bytes — they fall through to the front controller (see `static_forbidden`).
+    // try_files: serve an existing static file directly. Sources and dotfiles are never
+    // served as static bytes — they fall through to the front controller (see
+    // `static_forbidden`).
+    //
+    // The stat is made here, on the request's own thread, as nginx makes it: on a local
+    // filesystem it is answered from the kernel's cache in a microsecond or two, where
+    // handing it to the blocking pool (`tokio::fs`) cost two thread switches on every
+    // request — 10–15% of an upstream site's throughput, for a request that almost
+    // always finds no file. The docroot is expected to be local.
     let rel = sanitize(req.uri().path());
     if !rel.as_os_str().is_empty() && !static_forbidden(&rel) {
         let candidate = docroot.join(&rel);
-        if let Ok(meta) = tokio::fs::metadata(&candidate).await {
+        if let Ok(meta) = std::fs::metadata(&candidate) {
             if meta.is_file() {
                 why::note(|| Step::new("route", format!("static file /{}", rel.display())));
                 return Ok(serve_static(&candidate, &meta, req.method(), req.headers()).await);

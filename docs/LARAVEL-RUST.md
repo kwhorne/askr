@@ -19,10 +19,10 @@ request (`[server.app]` / `[site.app]`). Or you run the binary yourself and poin
 | **Static files** | Anything that exists under `root` (the application's `public/`) is served by Askr, with compression, `304`s and ranges. Hashed assets under `build/` get `Cache-Control: public, max-age=31536000, immutable`. The application sends no `Cache-Control` at all. |
 | **Everything else** | Forwarded to the application over a pooled keep-alive connection. |
 | **Forwarding headers** | `Host` is passed through unchanged, which is what the application's host check needs. `X-Forwarded-For`, `-Proto` and `-Host` are **set** by Askr, not appended to, so whatever a client claims is dropped (unless it came through one of your own `trusted_proxies`). |
-| **Compression** | Responses of a known length that the application didn't compress (it doesn't) get Brotli or gzip, and the `ETag` becomes weak. |
+| **Compression** | Responses of a known length that the application didn't compress (it doesn't) get Brotli or gzip, and the `ETag` becomes weak. One over 256 KiB is compressed as it streams, 64 KiB at a time, so its first byte doesn't wait for all of it. |
 | **Streaming** | Server-sent events and other responses without a known length pass through as they are produced. They are never buffered or compressed. |
 | **Deploys** | With `[server.app]`, the new build starts beside the old one and takes traffic once `/up` answers. See [Let Askr run it](#let-askr-run-it). |
-| **Restarts** | On SIGTERM the application stops accepting connections at once. Askr holds new requests and retries for `upstream_retry` seconds (default 10), so a restart is a pause, not a burst of `502`s. A `GET` (or other idempotent request) that hits a connection the application dropped is sent once more. |
+| **Restarts** | On SIGTERM the application stops accepting connections at once. Askr holds new requests and retries for `upstream_retry` seconds (default 10), so a restart is a pause, not a burst of `502`s. A `GET` (or other idempotent request) that hits a connection the application dropped is sent once more; a `POST` only goes over a connection idle for less than 1.5 s, so an application that closes idle connections can't drop one under it. |
 | **The rest** | [Redirects](HOSTING.md#2-redirects--wwwapex-and-httphttps), [rate limits](CONFIGURATION.md#ratelimit), the access log and metrics work as they do for PHP. |
 
 ## Let Askr run it
@@ -187,9 +187,12 @@ upstream = "127.0.0.1:8000"
 | `upstream_timeout` | `60` | Seconds to wait for response headers before Askr answers `504`. The application's own request timeout is 30 seconds, so it normally answers first. |
 | `upstream_retry` | `10` | Seconds to keep retrying while every address refuses connections, before Askr answers `502`. |
 
-The request body is read in full before it is forwarded, up to `max_body_size` (default
-`16M`, the same as the application's multipart limit). Buffering is what makes the retry
-safe for a `POST`, and nginx buffers request bodies by default for the same reason.
+A request body up to 64 KiB is read in full before it is forwarded, so that it can be
+sent again while the application restarts. A larger one — an upload — streams to the
+application as it arrives, once the application has accepted a connection: a restart
+is still a pause, and the upload is never held in memory whole. Either way the limit is
+`max_body_size` (default `16M`, the same as the application's multipart limit), and
+`upstream_timeout` counts from the end of the body.
 
 ## On the application's side
 

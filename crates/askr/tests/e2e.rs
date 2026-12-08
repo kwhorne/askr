@@ -4445,18 +4445,46 @@ impl EchoUpstream {
                 let mut reader = BufReader::new(conn.try_clone().unwrap());
                 let mut head = String::new();
                 let mut len = 0usize;
+                let mut chunked = false;
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                         break;
                     }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
                         len = v.trim().parse().unwrap_or(0);
                     }
+                    chunked |= lower.starts_with("transfer-encoding:") && lower.contains("chunked");
                     head.push_str(&line);
                 }
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
+                // A chunked body is read as an application would; one cut off midway
+                // (the proxy gave up on it) gets no answer.
+                if chunked {
+                    let mut whole = true;
+                    loop {
+                        let mut size = String::new();
+                        if reader.read_line(&mut size).unwrap_or(0) == 0 {
+                            whole = false;
+                            break;
+                        }
+                        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                        let mut chunk = vec![0u8; n + 2];
+                        if reader.read_exact(&mut chunk).is_err() {
+                            whole = false;
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    if !whole {
+                        continue;
+                    }
+                }
                 let reply = format!("UPSTREAM\n{head}\nBODY:{}", String::from_utf8_lossy(&body));
                 let _ = write!(
                     conn,
@@ -4598,6 +4626,78 @@ upstream_retry = 3
         t0.elapsed() < Duration::from_secs(10),
         "gave up after upstream_retry"
     );
+}
+
+/// A request body too large to hold streams to the upstream instead of being read whole
+/// first — and still waits out a restart, since it is only sent once a connection is
+/// open. Past `max_body_size` without a declared length, it is a 413 while it streams.
+#[test]
+fn a_large_upload_streams_to_the_upstream_and_waits_out_a_restart() {
+    let port = free_port();
+    let s = Server::start(
+        "upstream-upload",
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}"
+workers = "1"
+upstream = "127.0.0.1:{UP}"
+upstream_retry = 5
+max_body_size = "256K"
+"#
+        .replace("{UP}", &port.to_string()),
+    );
+    // Not listening yet: the upload waits for it, as a restart would make it.
+    let back = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(800));
+        EchoUpstream::start(port)
+    });
+    let big = "u".repeat(200_000);
+    let t0 = Instant::now();
+    let r = request_with_body(s.port, "POST", "/upload", &[], &big);
+    assert_eq!(
+        r.status,
+        200,
+        "{}\n{}",
+        &r.body[..r.body.len().min(500)],
+        s.log_contents()
+    );
+    assert!(
+        r.body.ends_with(&format!("BODY:{big}")),
+        "the whole body arrived"
+    );
+    assert!(
+        r.body.contains("content-length: 200000"),
+        "its length was passed on"
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(600),
+        "it waited for the upstream"
+    );
+    let up = back.join().unwrap();
+
+    // Only a little over the limit, so what is left unread when Askr answers fits in the
+    // socket's buffers and the client can read the answer.
+    let chunk = "u".repeat(100_000);
+    let chunked: String = (0..3)
+        .map(|_| format!("{:x}\r\n{chunk}\r\n", chunk.len()))
+        .collect::<String>()
+        + "0\r\n\r\n";
+    let t0 = Instant::now();
+    let r = request_with_body(
+        s.port,
+        "POST",
+        "/upload",
+        &[("Transfer-Encoding", "chunked")],
+        &chunked,
+    );
+    assert_eq!(r.status, 413, "{}", r.body);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "answered at once, not after the upstream gives up on the body"
+    );
+    up.stop();
 }
 
 #[test]
