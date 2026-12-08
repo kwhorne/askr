@@ -295,6 +295,7 @@ fn spawn(settings: &Arc<Settings>) -> std::io::Result<i32> {
     // The master's handlers are installed by now: blocked across the fork, so the child
     // has its own before one could run in it.
     let mask = crate::supervisor::block_lifecycle_signals();
+    let master = unsafe { libc::getpid() };
     // SAFETY: the child resets what it inherited and builds its own runtime; the master
     // forks its workers the same way.
     let pid = unsafe { libc::fork() };
@@ -305,6 +306,7 @@ fn spawn(settings: &Arc<Settings>) -> std::io::Result<i32> {
         -1 => Err(std::io::Error::last_os_error()),
         0 => {
             child_setup();
+            crate::supervisor::die_with_parent(master);
             crate::supervisor::restore_signals(&mask);
             let code = match run(settings.clone()) {
                 Ok(()) => 0,
@@ -329,10 +331,7 @@ fn child_setup() {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
         #[cfg(target_os = "linux")]
-        {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            libc::prctl(libc::PR_SET_DUMPABLE, 0);
-        }
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
     }
 }
 
@@ -615,6 +614,16 @@ async fn serve(settings: Arc<Settings>) -> anyhow::Result<()> {
             })
             .collect(),
         settings: settings.clone(),
+    });
+    // Where the master's death sends no SIGTERM (everywhere but Linux), look for it.
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if crate::supervisor::parent_gone() {
+                tracing::warn!("egress: the master is gone; stopping");
+                std::process::exit(0);
+            }
+        }
     });
     {
         let state = state.clone();

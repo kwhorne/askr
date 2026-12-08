@@ -505,6 +505,9 @@ pub async fn run(
     // Through a pipe this worker makes now, not tokio's per-process one, which a worker
     // forked after the master built a runtime shares with it — see `crate::term`.
     let mut sigterm = crate::term::Term::install()?;
+    // Where the master's death sends no SIGTERM (everywhere but Linux), look for it.
+    let mut orphan = tokio::time::interval(Duration::from_secs(1));
+    orphan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -555,6 +558,13 @@ pub async fn run(
                 draining.store(true, Ordering::SeqCst);
                 tracing::info!(served = rt.served.load(Ordering::SeqCst), "SIGTERM: draining");
                 break;
+            }
+            _ = orphan.tick() => {
+                if crate::supervisor::parent_gone() {
+                    draining.store(true, Ordering::SeqCst);
+                    tracing::warn!("the master is gone: draining");
+                    break;
+                }
             }
         }
     }

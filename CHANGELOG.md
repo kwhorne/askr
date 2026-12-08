@@ -71,6 +71,11 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
   stop` right after a start) ended the master at once and left the workers it had
   forked so far running, with nothing to stop them. The handlers now come first, and a
   worker forked while a stop begins is told too.
+- **Workers outlived a master that was killed.** A master that died without its
+  shutdown path (`SIGKILL`, the OOM killer) left its workers running, still accepting on
+  the listening socket with the release they had, and nothing to stop them. On Linux
+  every process the master forks now gets `SIGTERM` when it dies and drains; elsewhere
+  web workers notice within a second.
 
 ### Security
 
