@@ -15,7 +15,7 @@
 //! for development. Presence channels list their members and announce who joins and
 //! leaves, across every worker (see `presence.rs`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -279,22 +279,54 @@ struct Item {
 
 /// A per-worker registry of live WebSocket connections. The broadcast-ring tailer
 /// hands each event only to the connections of its app that are subscribed to its
-/// channel.
+/// channel, found through an index of who is subscribed to what.
 ///
 /// It used to hand every event to every connection, each filtering for itself. A
 /// connection that fell 256 events behind was dropped — so a burst on one app's channel
-/// disconnected a quiet client of another app, which had asked for none of it.
+/// disconnected a quiet client of another app, which had asked for none of it. And it
+/// then looked at every connection for every event, under the hub's lock: 90 µs an event
+/// with 10,000 connections in a worker, 570 µs with 50,000.
 #[derive(Default)]
 pub struct PusherHub {
-    conns: Mutex<Vec<Conn>>,
+    inner: Mutex<Hub>,
+}
+
+#[derive(Default)]
+struct Hub {
+    next: u64,
+    conns: HashMap<u64, Conn>,
+    /// App → channel → the connections subscribed to it.
+    index: HashMap<Option<String>, HashMap<String, HashSet<u64>>>,
 }
 
 struct Conn {
+    /// The only sender: removing the connection from the hub ends its task's queue.
     tx: mpsc::Sender<Item>,
     /// `[[pusher.app]]` id, or `None` with a single top-level secret.
     app: Option<String>,
-    /// The channels this connection is subscribed to, shared with its task.
-    subs: Subs,
+    /// The channels it is in the index under.
+    channels: HashSet<String>,
+}
+
+impl Hub {
+    fn remove(&mut self, id: u64) {
+        let Some(c) = self.conns.remove(&id) else {
+            return;
+        };
+        if let Some(chans) = self.index.get_mut(&c.app) {
+            for ch in &c.channels {
+                if let Some(ids) = chans.get_mut(ch) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        chans.remove(ch);
+                    }
+                }
+            }
+            if chans.is_empty() {
+                self.index.remove(&c.app);
+            }
+        }
+    }
 }
 
 type Subs = std::sync::Arc<Mutex<HashSet<String>>>;
@@ -302,11 +334,69 @@ type Subs = std::sync::Arc<Mutex<HashSet<String>>>;
 /// Events a connection may fall behind by before it is dropped (and reconnects).
 const CONN_QUEUE: usize = 256;
 
+/// A connection's place in the hub, given up when its task ends.
+struct Registered {
+    hub: std::sync::Arc<PusherHub>,
+    id: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if let Ok(mut h) = self.hub.inner.lock() {
+            h.remove(self.id);
+        }
+    }
+}
+
 impl PusherHub {
-    fn register(&self, app: Option<String>, subs: Subs) -> mpsc::Receiver<Item> {
+    fn register(
+        self: &std::sync::Arc<Self>,
+        app: Option<String>,
+    ) -> (Registered, mpsc::Receiver<Item>) {
         let (tx, rx) = mpsc::channel(CONN_QUEUE);
-        self.conns.lock().unwrap().push(Conn { tx, app, subs });
-        rx
+        let mut h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        h.next += 1;
+        let id = h.next;
+        h.conns.insert(
+            id,
+            Conn {
+                tx,
+                app,
+                channels: HashSet::new(),
+            },
+        );
+        (
+            Registered {
+                hub: self.clone(),
+                id,
+            },
+            rx,
+        )
+    }
+
+    /// Bring the index in line with the channels connection `id` is now subscribed to.
+    fn subscriptions(&self, id: u64, subs: &HashSet<String>) {
+        let mut h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Hub { conns, index, .. } = &mut *h;
+        let Some(c) = conns.get_mut(&id) else {
+            return;
+        };
+        if c.channels == *subs {
+            return;
+        }
+        let chans = index.entry(c.app.clone()).or_default();
+        for gone in c.channels.difference(subs) {
+            if let Some(ids) = chans.get_mut(gone) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    chans.remove(gone);
+                }
+            }
+        }
+        for new in subs.difference(&c.channels) {
+            chans.entry(new.clone()).or_default().insert(id);
+        }
+        c.channels.clone_from(subs);
     }
 
     /// Deliver an event to the connections that asked for it.
@@ -326,37 +416,51 @@ impl PusherHub {
             except,
             version,
         };
-        self.conns.lock().unwrap().retain(|c| {
-            let wanted = c.app == item.app
-                && c.subs
-                    .lock()
-                    .map(|s| s.contains(&item.channel))
-                    .unwrap_or(false);
-            if wanted {
-                // Full: this client can't keep up with its own channels. Dropping it
-                // makes it reconnect and resubscribe, rather than miss events silently.
-                c.tx.try_send(item.clone()).is_ok()
-            } else {
-                !c.tx.is_closed()
-            }
-        });
+        let mut h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ids) = h.index.get(&item.app).and_then(|c| c.get(channel)) else {
+            return;
+        };
+        // Full: this client can't keep up with its own channels. Dropping it makes it
+        // reconnect and resubscribe, rather than miss events silently.
+        let dropped: Vec<u64> = ids
+            .iter()
+            .filter(|id| match h.conns.get(id) {
+                Some(c) => c.tx.try_send(item.clone()).is_err(),
+                None => true,
+            })
+            .copied()
+            .collect();
+        for id in dropped {
+            h.remove(id);
+        }
     }
 
     /// Connections whose task is still running. A draining worker waits for these too:
     /// they are spawned apart from the HTTP connections it counts, and exiting first
     /// would cut them before they had sent their close frame.
     pub fn open(&self) -> usize {
-        self.conns
+        self.inner
             .lock()
-            .unwrap()
-            .iter()
+            .unwrap_or_else(|e| e.into_inner())
+            .conns
+            .values()
             .filter(|c| !c.tx.is_closed())
             .count()
     }
 
-    /// Drop closed connections (called periodically).
+    /// Drop closed connections (called periodically). A connection leaves the hub when
+    /// its task ends; this catches one whose task never got that far.
     pub fn prune(&self) {
-        self.conns.lock().unwrap().retain(|c| !c.tx.is_closed());
+        let mut h = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let closed: Vec<u64> = h
+            .conns
+            .iter()
+            .filter(|(_, c)| c.tx.is_closed())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            h.remove(id);
+        }
     }
 }
 
@@ -555,7 +659,7 @@ pub async fn serve(
     }
     let mut ws = FragmentCollector::new(ws);
     let subs: Subs = Default::default();
-    let mut rx = hub.register(app.clone(), subs.clone());
+    let (registered, mut rx) = hub.register(app.clone());
     let (sock, sid) = socket_id();
     let seen = std::cell::RefCell::new(std::collections::HashMap::new());
     let _departure = Departure {
@@ -617,7 +721,9 @@ pub async fn serve(
                         let reply = {
                             let mut subs = subs.lock().unwrap_or_else(|e| e.into_inner());
                             let me = Me { sock, id: &sid, app: app.as_deref(), seen: &seen };
-                            handle_client_message(&frame.payload, &mut subs, &me, secret.as_deref())
+                            let reply = handle_client_message(&frame.payload, &mut subs, &me, secret.as_deref());
+                            hub.subscriptions(registered.id, &subs);
+                            reply
                         };
                         if let Some(reply) = reply {
                             if ws.write_frame(Frame::text(Payload::Owned(reply.into_bytes()))).await.is_err() {
@@ -873,6 +979,44 @@ pub fn is_ws_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore]
+    fn bench_deliver() {
+        for n in [1_000usize, 10_000, 50_000] {
+            let hub = std::sync::Arc::new(PusherHub::default());
+            let mut rxs = Vec::new();
+            for i in 0..n {
+                let (reg, rx) = hub.register(Some("app".into()));
+                let subs: HashSet<String> = [format!("private-orders.{}", i % 1000)].into();
+                hub.subscriptions(reg.id, &subs);
+                rxs.push((reg, rx));
+            }
+            let payload =
+                br#"{"event":"OrderShipped","data":{"id":1},"_askr_pusher":{"app":"app"}}"#;
+            let t = std::time::Instant::now();
+            let k = 200;
+            for e in 0..k {
+                hub.deliver(&format!("private-orders.{}", e % 1000), payload);
+            }
+            let el = t.elapsed();
+            let got: usize = rxs
+                .iter_mut()
+                .map(|(_, r)| {
+                    let mut c = 0;
+                    while r.try_recv().is_ok() {
+                        c += 1;
+                    }
+                    c
+                })
+                .sum();
+            eprintln!(
+                "{n} conns: {:.1} us per event, {got} delivered",
+                el.as_secs_f64() * 1e6 / k as f64
+            );
+        }
+    }
+
     use super::*;
     use std::collections::HashSet;
 
@@ -1191,13 +1335,15 @@ mod tests {
     /// another app that happens to use the same channel name.
     #[test]
     fn a_burst_in_one_app_does_not_disconnect_another_apps_client() {
-        let hub = PusherHub::default();
-        let subs = |c: &str| -> Subs {
-            std::sync::Arc::new(Mutex::new([c.to_string()].into_iter().collect()))
+        let hub = std::sync::Arc::new(PusherHub::default());
+        let join = |app: &str, channel: &str| {
+            let (reg, rx) = hub.register(Some(app.into()));
+            hub.subscriptions(reg.id, &[channel.to_string()].into());
+            (reg, rx)
         };
-        let mut busy = hub.register(Some("a".into()), subs("demo"));
-        let quiet = hub.register(Some("b".into()), subs("demo"));
-        let unsubscribed = hub.register(Some("a".into()), subs("other"));
+        let (busy_reg, mut busy) = join("a", "demo");
+        let quiet = join("b", "demo");
+        let unsubscribed = join("a", "other");
 
         let event = serde_json::json!({
             "event": "e", "data": "d", ORIGIN: {"app": "a"}
@@ -1207,18 +1353,58 @@ mod tests {
             hub.deliver("demo", event.as_bytes());
         }
 
-        let conns = hub.conns.lock().unwrap();
+        let h = hub.inner.lock().unwrap();
         assert_eq!(
-            conns.len(),
+            h.conns.len(),
             2,
             "only the client that fell behind on its own channel goes"
         );
-        assert!(conns.iter().any(|c| c.app.as_deref() == Some("b")));
-        drop(conns);
+        assert!(h.conns.values().any(|c| c.app.as_deref() == Some("b")));
+        assert!(
+            !h.index[&Some("a".to_string())].contains_key("demo"),
+            "and it leaves the index"
+        );
+        drop(h);
         assert!(
             busy.try_recv().is_ok(),
             "the subscribed client of app a got the events"
         );
-        drop((quiet, unsubscribed));
+        // Its queue ends once what was queued is read: its task stops, and the client
+        // reconnects.
+        while busy.try_recv().is_ok() {}
+        assert!(matches!(
+            busy.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        drop((busy_reg, quiet, unsubscribed));
+        assert!(hub.inner.lock().unwrap().conns.is_empty());
+        assert!(hub.inner.lock().unwrap().index.is_empty());
+    }
+
+    /// The index follows a connection's subscriptions: an event reaches it only while it
+    /// is subscribed, and a connection that goes leaves nothing behind.
+    #[test]
+    fn the_index_follows_subscribe_and_unsubscribe() {
+        let hub = std::sync::Arc::new(PusherHub::default());
+        let (reg, mut rx) = hub.register(None);
+        let event = br#"{"event":"e","data":"d"}"#;
+        hub.deliver("orders", event);
+        assert!(rx.try_recv().is_err(), "not subscribed yet");
+
+        hub.subscriptions(reg.id, &["orders".to_string(), "chat".to_string()].into());
+        hub.deliver("orders", event);
+        hub.deliver("chat", event);
+        assert_eq!(rx.try_recv().unwrap().channel, "orders");
+        assert_eq!(rx.try_recv().unwrap().channel, "chat");
+
+        hub.subscriptions(reg.id, &["chat".to_string()].into());
+        hub.deliver("orders", event);
+        assert!(rx.try_recv().is_err(), "unsubscribed from orders");
+        assert_eq!(hub.inner.lock().unwrap().index[&None].len(), 1);
+
+        assert_eq!(hub.open(), 1);
+        drop(reg);
+        assert_eq!(hub.open(), 0);
+        assert!(hub.inner.lock().unwrap().index.is_empty());
     }
 }
