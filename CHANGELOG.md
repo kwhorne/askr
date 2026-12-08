@@ -77,6 +77,12 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 ### Changed
 
+- **Broadcast events up to Pusher's 10 KB.** The shared-memory ring held channel names up
+  to 64 bytes and events up to 3 KB, so an ordinary Laravel broadcast — a model with a few
+  relations, or a long model channel name — was refused with `413`. Its slots are now
+  16 KB and page-aligned: channel names up to 200 bytes, and 10 KB of `data` with its
+  JSON escaping. A page is taken only when written, so a ring of small events costs about
+  4 MB, against 3.2 MB before.
 - **Faster in front of an application that is its own HTTP server** (`upstream`,
   `[site.app]`, Laravel Rust). Measured on Linux with two workers in front of a minimal
   hyper server:

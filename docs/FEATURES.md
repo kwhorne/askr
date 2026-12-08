@@ -529,10 +529,12 @@ Verified with `pusher-js` 8.6: the member list, `me`, `member_added`, and
 
 ### Limits
 
-The shared-memory broadcast ring holds channel names up to 64 bytes and events (name and
-data, as JSON) up to 3 KB. A trigger over either is refused with `413`, so the
-application's broadcast fails visibly. Earlier releases answered `200` and dropped the
-event. Presence channel names are held to the same 64 bytes.
+The shared-memory broadcast ring holds channel names up to 200 bytes and events (name and
+data, as JSON) up to about 16 KB: Pusher's 10 KB of `data`, JSON-escaped once more inside
+the event, fits with room to spare. A trigger over either is refused with `413`, so the
+application's broadcast fails visibly. Presence channel names are held to the same 200
+bytes. The ring is 1,024 slots of 16 KB in shared memory, taken a page at a time as it is
+written: about 4 MB while the events are small.
 
 ## 4. `askr_defer()` — work after the response is sent
 
