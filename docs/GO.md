@@ -49,7 +49,8 @@ the application's `[[site]]`.
 | --- | --- | --- |
 | `args` | `[]` | The web server's arguments, one per item. `{host}` and `{port}` become the address Askr chose: `["-addr", "{host}:{port}"]`. |
 | `host_env` | `SERVER_HOST` | The variable the server is told its host in, always `127.0.0.1`. `""`: not told. |
-| `port_env` | `SERVER_PORT` | The variable it is told its port in, e.g. `PORT`. `""`: not told. With both `""`, `args` must hold `{port}`. |
+| `port_env` | `SERVER_PORT` | The variable it is told its port in, e.g. `PORT`. `""`: not told; then `addr_env` or `{port}` in `args` must tell it. |
+| `addr_env` | — | A variable it is told `host:port` in, e.g. `HTTP_ADDR` = `127.0.0.1:41234`, for an application that reads one address. |
 | `health_path` | `/up` | What Askr asks to know that a new build is up and that a serving one is not hung, e.g. `/healthz`. |
 | `queue_command` | `queue:work` | The arguments a queue worker gets after `command`, split on spaces: `"work --queue default"`. |
 | `schedule_command` | `schedule:work` | The same, for the scheduler that `schedule = true` keeps running. |
@@ -67,7 +68,7 @@ application has, or a wrong path goes unnoticed until a build is broken.
 ## On the application's side
 
 **Listen where you are told, on loopback.** Read the address from the flag or from the
-variable named in `port_env`, and only from there. Askr chooses a new port for each build.
+variables named in `port_env` or `addr_env`, and only from there. Askr chooses a new port for each build.
 
 **Finish what you hold on SIGTERM.** On a deploy the old build gets SIGTERM about a
 second after the new one serves, and gets SIGKILL after `drain` (25 s by default).

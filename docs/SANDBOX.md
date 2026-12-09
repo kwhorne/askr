@@ -184,7 +184,8 @@ instead, the log says so once per process, and the report says how many were mis
 - **`sandbox_write`**: the directories written in, widened to the first directory inside
   the application (`storage`, `bootstrap`) and to `/tmp`.
 - **`sandbox_connect`**: the ports connected to over TCP, without the ones Askr adds
-  itself. UDP ports are listed, but not suggested: Landlock doesn't restrict UDP.
+  itself — unless those are all there were, since an empty list restricts nothing. UDP
+  ports are listed, but not suggested: Landlock doesn't restrict UDP.
 - **`sandbox_hide`**: the directories at `/` that nothing read and no application lives
   in, other than what every process needs (`/usr`, `/etc`, `/lib`, `/var`, …).
 
@@ -197,8 +198,8 @@ of the site it belongs to, from what its processes did and nothing the workers d
 write inside the application is suggested relative to it (`sandbox_write = ["storage"]`),
 whether it went through `current` or into the build it resolved to, so the suggestion
 holds for the next deploy too; `.` means it wrote in the application's own directory. Its
-`sandbox_connect` is every TCP port it connected to: Askr adds nothing to it but the
-egress proxy's.
+`sandbox_connect` is every TCP port it connected to but the egress proxy's, which Askr
+adds itself.
 
 What to know:
 

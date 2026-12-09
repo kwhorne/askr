@@ -60,9 +60,14 @@ func serve(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "", "host:port to listen on")
 	fs.Parse(args)
-	// Askr says where twice here: in the arguments and in HOST/PORT. They must agree.
+	// Askr says where more than once here: in the arguments, in HOST/PORT, and in ADDR
+	// when addr_env names it. They must agree.
 	if env := net.JoinHostPort(os.Getenv("HOST"), os.Getenv("PORT")); *addr != env {
 		note("serve %s: -addr %q but HOST:PORT %q", version, *addr, env)
+		os.Exit(1)
+	}
+	if env, ok := os.LookupEnv("ADDR"); ok && env != *addr {
+		note("serve %s: -addr %q but ADDR %q", version, *addr, env)
 		os.Exit(1)
 	}
 

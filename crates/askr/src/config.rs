@@ -124,6 +124,10 @@ pub struct AppSpec {
     /// none), e.g. `PORT`.
     #[serde(default)]
     pub port_env: Option<String>,
+    /// A variable the web server reads `host:port` from, e.g. `HTTP_ADDR` (default:
+    /// none).
+    #[serde(default)]
+    pub addr_env: Option<String>,
     /// What Askr asks to know a build is up and a serving one is not hung (default
     /// `/up`), e.g. `/healthz`.
     #[serde(default)]
@@ -255,14 +259,24 @@ fn resolve_backend(
     }
     let host_env = env_name(spec.host_env.as_deref(), "SERVER_HOST", "host_env", place)?;
     let port_env = env_name(spec.port_env.as_deref(), "SERVER_PORT", "port_env", place)?;
-    anyhow::ensure!(
-        host_env.is_none() || host_env != port_env,
-        "{place} app.host_env and app.port_env are both {:?}",
-        host_env.as_deref().unwrap_or_default()
-    );
+    let addr_env = env_name(spec.addr_env.as_deref(), "", "addr_env", place)?;
+    let named = [
+        ("host_env", &host_env),
+        ("port_env", &port_env),
+        ("addr_env", &addr_env),
+    ];
+    for (i, (a, x)) in named.iter().enumerate() {
+        for (b, y) in &named[i + 1..] {
+            anyhow::ensure!(
+                x.is_none() || *x != *y,
+                "{place} app.{a} and app.{b} are both {:?}",
+                x.as_deref().unwrap_or_default()
+            );
+        }
+    }
     for k in spec.env.keys() {
         anyhow::ensure!(
-            Some(k) != host_env.as_ref() && Some(k) != port_env.as_ref(),
+            named.iter().all(|(_, n)| n.as_ref() != Some(k)),
             "{place} app.env sets {k}, which Askr chooses — it starts each build on a \
              loopback port of its own and sends the traffic there"
         );
@@ -294,11 +308,11 @@ fn resolve_backend(
         "{place} app.health_path {health_path:?} must be a path starting with / — \
          printable ASCII, no spaces"
     );
-    let told = host_env.is_some() || port_env.is_some();
+    // The host alone is no address: a server told only that would never be found.
     anyhow::ensure!(
-        told || spec.args.iter().any(|a| a.contains("{port}")),
-        "{place} app: with host_env and port_env both \"\", nothing tells the application \
-         its port — put {{port}} in app.args"
+        port_env.is_some() || addr_env.is_some() || spec.args.iter().any(|a| a.contains("{port}")),
+        "{place} app: with port_env = \"\", nothing tells the application its port — set \
+         addr_env, or put {{port}} in app.args"
     );
     anyhow::ensure!(
         spec.queue <= 64,
@@ -336,6 +350,7 @@ fn resolve_backend(
         args: spec.args.clone(),
         host_env,
         port_env,
+        addr_env,
         health_path,
         queue_command,
         schedule_command,
@@ -2735,6 +2750,7 @@ mod tests {
         let a = &r.config.apps[0];
         assert_eq!(a.host_env.as_deref(), Some("SERVER_HOST"));
         assert_eq!(a.port_env.as_deref(), Some("SERVER_PORT"));
+        assert_eq!(a.addr_env, None);
         assert_eq!(a.health_path, "/up");
         assert!(a.args.is_empty());
         assert_eq!(a.queue_command, ["queue:work"]);
@@ -2766,6 +2782,14 @@ mod tests {
         assert!(err("queue_command = \" \"").contains("queue_command is empty"));
         assert!(err("host_env = \"\"\nport_env = \"\"").contains("{port}"));
         assert!(resolved("host_env = \"\"\nport_env = \"\"\nargs = [\"{port}\"]", "").is_ok());
+        // The host alone (SERVER_HOST, by default) tells it no port.
+        assert!(err("port_env = \"\"").contains("nothing tells the application its port"));
+        let r = resolved("port_env = \"\"\naddr_env = \"HTTP_ADDR\"", "").unwrap();
+        assert_eq!(r.config.apps[0].addr_env.as_deref(), Some("HTTP_ADDR"));
+        assert_eq!(r.config.apps[0].port_env, None);
+        assert!(err("addr_env = \"SERVER_PORT\"").contains("both"));
+        assert!(err("addr_env = \"HTTP-ADDR\"").contains("not a variable name"));
+        assert!(err("addr_env = \"ADDR\"\nenv = { ADDR = \"x\" }").contains("app.env sets ADDR"));
 
         // [egress]: the application is told where it listens, and may not say otherwise.
         let keys = std::env::temp_dir().join(format!("askr-cfg-gen-keys-{}", std::process::id()));

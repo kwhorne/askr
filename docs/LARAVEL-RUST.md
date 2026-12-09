@@ -63,7 +63,7 @@ queue   = 1
 | `queue` | `0` | `queue:work` processes to keep running. |
 | `schedule` | `false` | Keep one `schedule:work` running. It runs `schedule:run` every minute itself, so no cron entry is needed. |
 | `release` | `[]` | Commands run with the new build, in order, before it serves: `["migrate --force"]`. One that fails stops the deploy. |
-| `env` | — | Environment for every process, as a table: `env = { RUST_LOG = "info" }`. It comes on top of Askr's own environment and the application's `.env`. `SERVER_HOST` and `SERVER_PORT` (the variables `host_env` and `port_env` name) are Askr's to set, and so is `ASKR_EGRESS_URL` with `[egress]`. |
+| `env` | — | Environment for every process, as a table: `env = { RUST_LOG = "info" }`. It comes on top of Askr's own environment and the application's `.env`. `SERVER_HOST` and `SERVER_PORT` (the variables `host_env`, `port_env` and `addr_env` name) are Askr's to set, and so is `ASKR_EGRESS_URL` with `[egress]`. |
 | `ready_timeout` | `30` | Seconds a new build gets to answer `/up`. |
 | `drain` | `25` | Seconds an old process gets to finish after SIGTERM, before SIGKILL. The application's own `SERVER_SHUTDOWN_TIMEOUT` is 20. |
 | `health_interval` | `10` | Seconds between `/up` checks of the server that is serving. `0` turns them off. |
@@ -74,7 +74,7 @@ queue   = 1
 | `sandbox_connect` | `[]` | Linux 6.7+: the TCP ports it may connect to, e.g. `[443, 5432, 6379]`. Empty: not restricted. With `[egress]`, the proxy's port is added to a non-empty list, and the key files' directories are hidden from every application. |
 | `sandbox_required` | `false` | Don't start it unless the kernel enforces all of the sandbox. |
 | `log_prefix` | `false` | `true` starts each line it writes with the process that wrote it: `shop.test web[4242] \| …`. See **Output** below. |
-| `args`, `host_env`, `port_env`, `health_path`, `queue_command`, `schedule_command` | Laravel Rust's | How the binary is started and asked, for an application other than Laravel Rust. See [Go](GO.md#configuration). |
+| `args`, `host_env`, `port_env`, `addr_env`, `health_path`, `queue_command`, `schedule_command` | Laravel Rust's | How the binary is started and asked, for an application other than Laravel Rust. See [Go](GO.md#configuration). |
 
 `upstream_timeout` and `upstream_retry` apply as they do to `upstream`. `upstream` and `app`
 can't both be set on the same server or site. `--cow` can't run applications.

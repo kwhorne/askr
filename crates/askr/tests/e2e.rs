@@ -7083,7 +7083,7 @@ fn go_release(app: &std::path::Path, bin: &std::path::Path, version: &str) -> Pa
 }
 
 /// A Go `net/http` server, run by Askr with the keys an application other than Laravel
-/// Rust needs: told its address in `-addr {host}:{port}` and in `HOST`/`PORT`, asked
+/// Rust needs: told its address in `-addr {host}:{port}`, `HOST`/`PORT` and `ADDR`, asked
 /// `/healthz` (its `/up` is a 500), with a queue worker and a release command of its own.
 /// It is told where `[egress]` listens, its answers are read by the output guard, and a
 /// deploy finishes the request it holds before the old build exits.
@@ -7129,6 +7129,7 @@ command = "app"
 args = ["serve", "-addr", "{host}:{port}"]
 host_env = "HOST"
 port_env = "PORT"
+addr_env = "ADDR"
 health_path = "/healthz"
 queue = 1
 queue_command = "work"
@@ -7167,6 +7168,11 @@ listen = "127.0.0.1:{ADMIN}"
     assert!(r.body.starts_with("go version=1"), "{}", r.body);
     let first_pid = pid_in(&r.body);
     assert_eq!(get(s.port, "/robots.txt").body, "static\n");
+    // The server checked that it is the address it listens on.
+    assert!(
+        get(s.port, "/env/ADDR").body.starts_with("127.0.0.1:"),
+        "addr_env"
+    );
     wait_for("the queue worker", Duration::from_secs(5), || {
         fake_log(&log).contains("work 1 ")
     });
