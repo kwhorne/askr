@@ -3,7 +3,16 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.15.0 — 2026-12-09
+
+Follow-ups from a review of 1.14:
+- `addr_env`, for an application that reads its whole address from one variable;
+- a configuration that never tells an application its port is refused at startup;
+- `askr sandbox-report` no longer suggests the ports Askr adds itself.
+
+Each change has a test, and the port check fails without its fix. The Go end-to-end test
+now covers `addr_env`. It ran on macOS locally, and in CI on Linux. See
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1150) for the configuration that is now refused.
 
 ### Added
 

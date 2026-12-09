@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.14.0; ARCH=$(uname -m)
+VER=v1.15.0; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.14.0     # or :1.14 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.15.0     # or :1.15 to follow patches
 ```
 
-Pin the **exact** version in production and bump it deliberately. `:1.14` follows
+Pin the **exact** version in production and bump it deliberately. `:1.15` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.14.0-full`) are the same server built with the optional features
+The `-full` tags (`1.15.0-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,25 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.15.0
+
+What can bite you:
+
+- **`port_env = ""` is refused at startup unless something else gives the port.** Without
+  `addr_env` or `{port}` in `args`, such an application was never told its port and never
+  came up. Askr used to wait for it until `ready_timeout`; it now stops at startup and
+  says why. Set `addr_env`, or put `{port}` in `args`.
+- **`askr sandbox-report` leaves the egress proxy's port out of an application's
+  `sandbox_connect`.** Askr adds that port itself, so a list without it is still
+  complete. If the ports seen are only Askr's own, for an application or the workers,
+  they stay in the suggestion. Before, the suggestion came out `[]`, which restricts
+  nothing.
+
+Worth adopting:
+
+- **`addr_env`** for a Go application that reads `HTTP_ADDR` or `LISTEN_ADDR`, in place of
+  a wrapper script. See [Go](GO.md#configuration).
 
 ### To 1.14.0
 
