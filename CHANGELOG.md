@@ -3,6 +3,28 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Added
+
+- **`addr_env` for an application that reads one address.** Many Go applications read
+  `HTTP_ADDR` or `LISTEN_ADDR` rather than a flag or a separate host and port.
+  `addr_env = "HTTP_ADDR"` sets it to `127.0.0.1:<port>`.
+
+### Fixed
+
+- **`port_env = ""` with no other way to give the port was accepted.** `host_env` still
+  defaulted to `SERVER_HOST`, and that passed the check, though a host alone is no
+  address. The application was never told its port, and the start failed only after
+  `ready_timeout`. It is now refused at startup unless `addr_env` or `{port}` in `args`
+  tells the port.
+- **`askr sandbox-report` suggested the egress proxy's port for an application.** Askr
+  adds that port itself, as it does for the workers. It is now noted as Askr's and left
+  out of the suggestion.
+- **A suggestion of nothing but Askr's own ports came out empty**, for the workers or an
+  application. An empty `sandbox_connect` restricts nothing, so those ports are now kept
+  in it.
+
 ## 1.14.0 — 2026-12-09
 
 Run a Go binary, or any binary that is its own HTTP server, the way Askr runs Laravel Rust.

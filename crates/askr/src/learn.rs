@@ -103,6 +103,10 @@ pub struct Context {
     pub apps: Vec<String>,
     /// The ports Askr adds to `sandbox_connect` itself.
     pub askr_ports: Vec<u16>,
+    /// The ports Askr adds to an application's `sandbox_connect` itself: the egress
+    /// proxy's. (Learn files before 1.14.1 don't have it.)
+    #[serde(default)]
+    pub app_askr_ports: Vec<u16>,
     /// The directories at `/` when learning started: the candidates for hiding.
     pub top_level: Vec<String>,
 }
@@ -143,14 +147,9 @@ impl Learned {
                 })
                 .unwrap_or_else(|| widened(dir))
         });
-        let connect = self
-            .workers
-            .ports()
-            .filter(|port| !self.context.askr_ports.contains(port))
-            .collect();
         Suggestion {
             write: outermost(write),
-            connect,
+            connect: own_ports(&self.workers, &self.context.askr_ports),
             hide: self.hide(&self.workers, &apps),
         }
     }
@@ -193,7 +192,7 @@ impl Learned {
         let dirs: Vec<PathBuf> = app.dirs.iter().map(PathBuf::from).collect();
         Suggestion {
             write,
-            connect: app.seen.ports().collect(),
+            connect: own_ports(&app.seen, &self.context.app_askr_ports),
             hide: self.hide(&app.seen, &dirs),
         }
     }
@@ -247,6 +246,19 @@ impl Observed {
             .iter()
             .filter(|(_, p)| p.kind != "udp")
             .map(|(port, _)| *port)
+    }
+}
+
+/// The TCP ports to suggest: those Askr doesn't add itself. Askr adds its ports only to a
+/// list with something in it, so one that would come out empty keeps them: an empty
+/// `sandbox_connect` restricts nothing.
+fn own_ports(seen: &Observed, askr: &[u16]) -> Vec<u16> {
+    let all: Vec<u16> = seen.ports().collect();
+    let theirs: Vec<u16> = all.iter().copied().filter(|p| !askr.contains(p)).collect();
+    if theirs.is_empty() {
+        all
+    } else {
+        theirs
     }
 }
 
@@ -398,7 +410,12 @@ pub fn render(l: &Learned) -> String {
             let _ = writeln!(o, "# In the [[site]] whose first host is {name:?}:");
             let _ = writeln!(o, "[site.app]");
         }
-        section(&mut o, &l.suggest_app(app), &app.seen, &[]);
+        section(
+            &mut o,
+            &l.suggest_app(app),
+            &app.seen,
+            &l.context.app_askr_ports,
+        );
     }
     o
 }
@@ -1296,6 +1313,7 @@ mod tests {
             Context {
                 apps: vec!["/srv/shop/releases/7".into(), "/srv/blog".into()],
                 askr_ports: vec![9180, 19200],
+                app_askr_ports: vec![9180],
                 top_level: [
                     "/bin", "/etc", "/home", "/root", "/srv", "/opt", "/tmp", "/usr",
                 ]
@@ -1355,6 +1373,11 @@ mod tests {
         assert!(text.contains("UDP"), "{text}");
         assert!(text.contains("Askr adds this itself"), "{text}");
         assert!(text.contains("A starting point"), "{text}");
+        // Only Askr's ports: kept, since an empty sandbox_connect would restrict nothing.
+        let mut only = learned();
+        only.workers.connect(9180, "tcp", "127.0.0.1".into());
+        only.workers.connect(53, "udp", "10.0.0.2".into());
+        assert_eq!(only.suggest().connect, [9180]);
         let back: Learned = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(back, l);
     }
@@ -1387,7 +1410,7 @@ mod tests {
 
     /// An application's writes inside it are relative — through `current` or in the
     /// build it resolved to, the same `storage` — so the suggestion holds for every
-    /// build. Its ports are all it connected to: Askr adds none for it.
+    /// build. The egress proxy's port is Askr's to add, as for the workers.
     #[test]
     fn an_application_s_suggestions_hold_for_every_build() {
         let mut l = learned();
@@ -1420,7 +1443,7 @@ mod tests {
         assert_eq!(s.write, ["/tmp", "."], "{:?}", app.seen.writes);
         assert!(app.seen.writes.contains_key("storage/logs"));
         assert!(app.seen.writes.contains_key("storage/framework/cache"));
-        assert_eq!(s.connect, [5432, 9180]);
+        assert_eq!(s.connect, [5432]);
         assert_eq!(s.hide, ["/home", "/root", "/opt"]);
 
         // Without the write in the directory itself, only what is inside it.
@@ -1438,6 +1461,14 @@ mod tests {
         );
         assert!(
             text.contains("first host is \"shop.example\":\n[site.app]"),
+            "{text}"
+        );
+        let app_part = text.split_once("\n[server.app]\n").unwrap().1;
+        assert!(app_part.contains("sandbox_connect = [5432]\n"), "{text}");
+        assert!(
+            app_part
+                .lines()
+                .any(|x| x.contains(" 9180 ") && x.ends_with("(Askr adds this itself)")),
             "{text}"
         );
         let back: Learned = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();

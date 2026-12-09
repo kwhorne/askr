@@ -2,7 +2,7 @@
 //!
 //! `[site.app]` (or `[server.app]`) names the application's binary. The master starts it
 //! on a loopback port of its own choosing, tells it the port (`SERVER_HOST`/`SERVER_PORT`
-//! by default; `host_env`, `port_env` and `{host}`/`{port}` in `args` for another
+//! by default; `host_env`, `port_env`, `addr_env` and `{host}`/`{port}` in `args` for another
 //! convention), waits until `/up` (`health_path`) answers, and only then
 //! publishes that port to the web workers through shared memory; the proxy reads it per
 //! request. Nothing in a worker has to be restarted for traffic to move.
@@ -96,6 +96,8 @@ pub struct App {
     /// The variables the web server is told its address in; `None`: not told that way.
     pub host_env: Option<String>,
     pub port_env: Option<String>,
+    /// The variable it is told `host:port` in.
+    pub addr_env: Option<String>,
     /// What the probe and the health check ask, e.g. `/up`.
     pub health_path: String,
     /// A queue worker's and the scheduler's arguments, e.g. `["queue:work"]`.
@@ -1231,6 +1233,9 @@ fn spawn(
         }
         if let Some(k) = &app.port_env {
             c.env(k, p.to_string());
+        }
+        if let Some(k) = &app.addr_env {
+            c.env(k, format!("127.0.0.1:{p}"));
         }
     }
     // Built here, entered by the child: kept open until the child has exec'd.

@@ -1578,6 +1578,12 @@ fn start_learning(file: PathBuf, config: &server::Config) -> anyhow::Result<()> 
         learn::Context {
             apps,
             askr_ports: config.askr_ports.clone(),
+            app_askr_ports: config
+                .egress
+                .as_ref()
+                .and_then(|e| e.port())
+                .into_iter()
+                .collect(),
             top_level,
         },
         learned_apps,
