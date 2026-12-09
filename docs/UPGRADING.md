@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.13.1; ARCH=$(uname -m)
+VER=v1.14.0; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.13.1     # or :1.13 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.14.0     # or :1.14 to follow patches
 ```
 
-Pin the **exact** version in production and bump it deliberately. `:1.13` follows
+Pin the **exact** version in production and bump it deliberately. `:1.14` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.13.1-full`) are the same server built with the optional features
+The `-full` tags (`1.14.0-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,31 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.14.0
+
+**Nothing to change for Laravel Rust.** Without the new keys, an application is started
+and asked as before: `SERVER_HOST`/`SERVER_PORT`, `/up`, `queue:work` and
+`schedule:work`.
+
+What can bite you:
+
+- **`ASKR_EGRESS_URL` in `app.env` beside `[egress]` is refused at startup.** Askr now sets
+  it for every application it runs, to where the proxy listens. Remove it from `app.env`.
+  The value Askr sets is the proxy's own address, so a hand-set one is no longer needed.
+- **Log lines about an application's health name the path asked.** For example, the
+  message is now `no answer` with `path=/up`, where it was `/up did not answer`. A log
+  alert that matches the old text needs to be updated. Startup errors in
+  `apps[].last_error` read as before with the default path, e.g. `did not answer /up
+  within 30s`.
+
+Worth adopting:
+
+- **A Go binary under `[server.app]`/`[site.app]`**: name its arguments (`args` with
+  `{host}`/`{port}`), the variable it reads its port from (`port_env`) and its health
+  route (`health_path`). See [Go](GO.md).
+- **`ASKR_EGRESS_URL` in the application**, in place of the proxy's address written into
+  its `.env`.
 
 ### To 1.13.1
 

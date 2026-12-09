@@ -3,7 +3,22 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.14.0 — 2026-12-09
+
+Run a Go binary, or any binary that is its own HTTP server, the way Askr runs Laravel Rust.
+
+`[server.app]` and `[site.app]` gain keys that say how the binary is started and asked.
+Without them nothing changes: their defaults are what Laravel Rust expects. Each running
+application also learns where the egress proxy listens.
+
+This was checked with a real Go `net/http` server in the end-to-end suite, on macOS and on
+Linux. The tests failed when the code was broken on purpose:
+- the probe asking `/up` instead of `health_path`;
+- the application not being watched by `sandbox_learn`.
+
+CI now runs these tests with Go installed. See [docs/GO.md](docs/GO.md), and
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1140) for the one configuration that is now
+refused.
 
 ### Added
 
