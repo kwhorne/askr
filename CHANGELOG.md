@@ -3,6 +3,31 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Added
+
+- **Applications other than Laravel Rust, such as a Go binary, under `[server.app]` and
+  `[site.app]`.** New keys say how the binary is started and asked:
+  - `args`, with `{host}` and `{port}` filled in.
+  - `host_env` and `port_env`, the variables it is told its address in.
+  - `health_path`, what the probe and the hang check ask.
+  - `queue_command` and `schedule_command`.
+
+  Their defaults are what Laravel Rust expects, so nothing changes without them. Mistakes
+  are refused at startup: a variable name that isn't one, a `health_path` that couldn't
+  go in a request line, an application nothing tells its port, or `app.env` setting a
+  variable Askr sets. See [docs/GO.md](docs/GO.md).
+- **`ASKR_EGRESS_URL` for every application Askr runs**, with `[egress]`: where the
+  proxy listens, `http://…` or `unix:/path`, so the address isn't configured twice.
+- **An end-to-end test with a real Go `net/http` server** behind Askr. It covers:
+  - start, release command, queue worker and `health_path`;
+  - a deploy that finishes a request the old build held;
+  - `ASKR_EGRESS_URL` and the output guard;
+  - on Linux, Landlock and `sandbox_learn`.
+
+  CI installs Go for it.
+
 ## 1.13.1 — 2026-12-08
 
 Fixes from a review of 1.12 and 1.13: the egress proxy's counts, and what sandbox-learn

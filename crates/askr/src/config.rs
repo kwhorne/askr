@@ -99,10 +99,10 @@ pub struct AppSpec {
     /// the directory above the site's `root`.
     #[serde(default)]
     pub dir: Option<PathBuf>,
-    /// `queue:work` processes to keep running (default 0).
+    /// Queue workers (`queue_command`) to keep running (default 0).
     #[serde(default)]
     pub queue: usize,
-    /// Keep one `schedule:work` running (default false).
+    /// Keep one scheduler (`schedule_command`) running (default false).
     #[serde(default)]
     pub schedule: bool,
     /// Environment for every process, on top of Askr's own and the application's `.env`.
@@ -112,7 +112,29 @@ pub struct AppSpec {
     /// `["migrate --force"]`. One that fails stops the deploy.
     #[serde(default)]
     pub release: Vec<String>,
-    /// Seconds a new build gets to answer `/up` (default 30).
+    /// The web server's arguments, one per item; `{host}` and `{port}` become the
+    /// address Askr chose, e.g. `["-addr", "{host}:{port}"]` (default: none).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The variable the web server reads its host from (default `SERVER_HOST`; `""`:
+    /// none). Always a loopback address.
+    #[serde(default)]
+    pub host_env: Option<String>,
+    /// The variable the web server reads its port from (default `SERVER_PORT`; `""`:
+    /// none), e.g. `PORT`.
+    #[serde(default)]
+    pub port_env: Option<String>,
+    /// What Askr asks to know a build is up and a serving one is not hung (default
+    /// `/up`), e.g. `/healthz`.
+    #[serde(default)]
+    pub health_path: Option<String>,
+    /// A queue worker's command, after `command` (default `queue:work`).
+    #[serde(default)]
+    pub queue_command: Option<String>,
+    /// The scheduler's command, after `command` (default `schedule:work`).
+    #[serde(default)]
+    pub schedule_command: Option<String>,
+    /// Seconds a new build gets to answer `health_path` (default 30).
     #[serde(default)]
     pub ready_timeout: Option<u64>,
     /// Seconds an old process gets to finish after SIGTERM (default 25).
@@ -231,9 +253,16 @@ fn resolve_backend(
             bin.display()
         );
     }
+    let host_env = env_name(spec.host_env.as_deref(), "SERVER_HOST", "host_env", place)?;
+    let port_env = env_name(spec.port_env.as_deref(), "SERVER_PORT", "port_env", place)?;
+    anyhow::ensure!(
+        host_env.is_none() || host_env != port_env,
+        "{place} app.host_env and app.port_env are both {:?}",
+        host_env.as_deref().unwrap_or_default()
+    );
     for k in spec.env.keys() {
         anyhow::ensure!(
-            k != "SERVER_HOST" && k != "SERVER_PORT",
+            Some(k) != host_env.as_ref() && Some(k) != port_env.as_ref(),
             "{place} app.env sets {k}, which Askr chooses — it starts each build on a \
              loopback port of its own and sends the traffic there"
         );
@@ -244,6 +273,33 @@ fn resolve_backend(
         anyhow::ensure!(!args.is_empty(), "{place} app.release has an empty command");
         release.push(args);
     }
+    let command_of = |v: &Option<String>, default: &str, key: &str| -> Result<Vec<String>> {
+        let args: Vec<String> = v
+            .as_deref()
+            .unwrap_or(default)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        anyhow::ensure!(!args.is_empty(), "{place} app.{key} is empty");
+        Ok(args)
+    };
+    let queue_command = command_of(&spec.queue_command, "queue:work", "queue_command")?;
+    let schedule_command = command_of(&spec.schedule_command, "schedule:work", "schedule_command")?;
+    let health_path = spec.health_path.clone().unwrap_or_else(|| "/up".into());
+    // It goes into a request line as it is.
+    anyhow::ensure!(
+        health_path.starts_with('/')
+            && health_path.len() <= 1024
+            && health_path.bytes().all(|b| b.is_ascii_graphic()),
+        "{place} app.health_path {health_path:?} must be a path starting with / — \
+         printable ASCII, no spaces"
+    );
+    let told = host_env.is_some() || port_env.is_some();
+    anyhow::ensure!(
+        told || spec.args.iter().any(|a| a.contains("{port}")),
+        "{place} app: with host_env and port_env both \"\", nothing tells the application \
+         its port — put {{port}} in app.args"
+    );
     anyhow::ensure!(
         spec.queue <= 64,
         "{place} app.queue = {} — more than 64 queue workers is a typo",
@@ -277,6 +333,12 @@ fn resolve_backend(
         dir,
         queue: spec.queue,
         schedule: spec.schedule,
+        args: spec.args.clone(),
+        host_env,
+        port_env,
+        health_path,
+        queue_command,
+        schedule_command,
         env: spec
             .env
             .iter()
@@ -290,6 +352,23 @@ fn resolve_backend(
         log_prefix: spec.log_prefix.unwrap_or(false),
     });
     Ok(Some(std::sync::Arc::new(up)))
+}
+
+/// What the applications Askr runs are told the egress proxy's address in.
+pub const EGRESS_URL: &str = "ASKR_EGRESS_URL";
+
+/// `host_env` / `port_env`: the variable, `default` when unset, none when `""`.
+fn env_name(v: Option<&str>, default: &str, key: &str, place: &str) -> Result<Option<String>> {
+    let name = v.unwrap_or(default);
+    if name.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            && !name.as_bytes()[0].is_ascii_digit(),
+        "{place} app.{key} {name:?} is not a variable name (letters, digits and _)"
+    );
+    Ok(Some(name.to_string()))
 }
 
 /// `health_*`: how the serving server is watched for hanging. `None` with
@@ -1671,6 +1750,15 @@ impl FileConfig {
             // Every application Askr runs is kept from the key files, and may reach the
             // proxy even where its own connections are limited.
             for a in &mut apps {
+                // Where it is, so the application needn't be told twice: `http://…` or
+                // `unix:/path`.
+                anyhow::ensure!(
+                    !a.env.iter().any(|(k, _)| k == EGRESS_URL),
+                    "the application for {} sets {EGRESS_URL} in app.env, which Askr sets \
+                     to where [egress] listens",
+                    a.name
+                );
+                a.env.push((EGRESS_URL.into(), e.listen.to_string()));
                 let sb = a.sandbox.get_or_insert_with(Default::default);
                 sb.hide.extend(e.secret_dirs());
                 if let (false, Some(port)) = (sb.connect.is_empty(), e.port()) {
@@ -2617,6 +2705,94 @@ mod tests {
                 .unwrap()
         );
         assert!(e.contains("server.app.sandbox_required"), "{e}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&keys);
+    }
+
+    /// The keys that let an application other than Laravel Rust — a Go binary — be run:
+    /// their defaults are what Laravel Rust expects, and what would break a start is
+    /// refused before anything runs.
+    #[test]
+    fn an_application_says_how_it_is_started_and_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = app_dir("generic");
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        let bin = dir.join("server");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved = |app: &str, egress: &str| {
+            FileConfig::parse(&format!(
+                "[server]\nlisten = \"127.0.0.1:18080\"\nroot = \"{root}/public\"\n\
+                 [server.app]\ncommand = \"server\"\ndir = \"{root}\"\n{app}\n{egress}",
+                root = dir.display(),
+            ))
+            .and_then(|c| c.resolve(4))
+        };
+        let err = |app: &str| format!("{:#}", resolved(app, "").err().unwrap());
+
+        let r = resolved("", "").unwrap();
+        let a = &r.config.apps[0];
+        assert_eq!(a.host_env.as_deref(), Some("SERVER_HOST"));
+        assert_eq!(a.port_env.as_deref(), Some("SERVER_PORT"));
+        assert_eq!(a.health_path, "/up");
+        assert!(a.args.is_empty());
+        assert_eq!(a.queue_command, ["queue:work"]);
+        assert_eq!(a.schedule_command, ["schedule:work"]);
+        assert!(!a.env.iter().any(|(k, _)| k == EGRESS_URL));
+
+        let r = resolved(
+            "args = [\"-addr\", \"{host}:{port}\"]\nhost_env = \"\"\nport_env = \"PORT\"\n\
+             health_path = \"/healthz\"\nqueue_command = \"work --queue default\"\n\
+             schedule_command = \"cron\"",
+            "",
+        )
+        .unwrap();
+        let a = &r.config.apps[0];
+        assert_eq!(a.args, ["-addr", "{host}:{port}"]);
+        assert_eq!(a.host_env, None);
+        assert_eq!(a.port_env.as_deref(), Some("PORT"));
+        assert_eq!(a.health_path, "/healthz");
+        assert_eq!(a.queue_command, ["work", "--queue", "default"]);
+        assert_eq!(a.schedule_command, ["cron"]);
+
+        // What would break a start, or a request line.
+        assert!(err("port_env = \"PORT\"\nenv = { PORT = \"80\" }").contains("app.env sets PORT"));
+        assert!(err("health_path = \"up\"").contains("health_path"));
+        assert!(err("health_path = \"/up HTTP/1.0\"").contains("health_path"));
+        assert!(err("port_env = \"MY-PORT\"").contains("not a variable name"));
+        assert!(err("port_env = \"9PORT\"").contains("not a variable name"));
+        assert!(err("host_env = \"ADDR\"\nport_env = \"ADDR\"").contains("both"));
+        assert!(err("queue_command = \" \"").contains("queue_command is empty"));
+        assert!(err("host_env = \"\"\nport_env = \"\"").contains("{port}"));
+        assert!(resolved("host_env = \"\"\nport_env = \"\"\nargs = [\"{port}\"]", "").is_ok());
+
+        // [egress]: the application is told where it listens, and may not say otherwise.
+        let keys = std::env::temp_dir().join(format!("askr-cfg-gen-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("k"), "sk-test").unwrap();
+        let egress = format!(
+            "[egress]\nlisten = \"127.0.0.1:9181\"\n\n[[egress.route]]\nname = \"api\"\n\
+             target = \"https://api.example.com\"\nsecret_file = \"{}/k\"\n",
+            keys.display()
+        );
+        let egress = egress.as_str();
+        let r = resolved("", egress).unwrap();
+        assert!(
+            r.config.apps[0]
+                .env
+                .iter()
+                .any(|(k, v)| k == EGRESS_URL && v == "http://127.0.0.1:9181"),
+            "{:?}",
+            r.config.apps[0].env
+        );
+        let e = format!(
+            "{:#}",
+            resolved("env = { ASKR_EGRESS_URL = \"x\" }", egress)
+                .err()
+                .unwrap()
+        );
+        assert!(e.contains(EGRESS_URL), "{e}");
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&keys);

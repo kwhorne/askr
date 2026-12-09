@@ -281,8 +281,8 @@ write into the docroot is **DENIED**, and normal pages serve unchanged.
 
 ## Applications Askr runs
 
-An application Askr starts itself — a Laravel Rust binary under `[server.app]` or
-`[site.app]` — gets its own Landlock sandbox, set per application:
+An application Askr starts itself — a Laravel Rust or [Go](GO.md) binary under
+`[server.app]` or `[site.app]` — gets its own Landlock sandbox, set per application:
 
 ```toml
 [server.app]

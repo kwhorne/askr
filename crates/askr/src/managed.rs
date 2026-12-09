@@ -1,7 +1,9 @@
-//! Applications that are their own HTTP server — Laravel Rust — run by Askr.
+//! Applications that are their own HTTP server — Laravel Rust, a Go binary — run by Askr.
 //!
 //! `[site.app]` (or `[server.app]`) names the application's binary. The master starts it
-//! on a loopback port of its own choosing, waits until `/up` answers, and only then
+//! on a loopback port of its own choosing, tells it the port (`SERVER_HOST`/`SERVER_PORT`
+//! by default; `host_env`, `port_env` and `{host}`/`{port}` in `args` for another
+//! convention), waits until `/up` (`health_path`) answers, and only then
 //! publishes that port to the web workers through shared memory; the proxy reads it per
 //! request. Nothing in a worker has to be restarted for traffic to move.
 //!
@@ -20,8 +22,8 @@
 //! a `500` from `/up` (Laravel's answer when the database is down) is the server speaking,
 //! and a new process would not fix what it reports.
 //!
-//! `queue:work` and `schedule:work` are supervised and replaced on a deploy the same way;
-//! both finish the work they hold on SIGTERM.
+//! `queue:work` and `schedule:work` (`queue_command`, `schedule_command`) are supervised
+//! and replaced on a deploy the same way; both finish the work they hold on SIGTERM.
 //!
 //! Every process runs in the application's directory *as it resolved when that
 //! generation started*. With a `current → releases/N` symlink, the old server keeps
@@ -84,11 +86,21 @@ pub struct App {
     pub command: PathBuf,
     /// The application's base path, as configured (not resolved: see the module docs).
     pub dir: PathBuf,
-    /// `queue:work` processes.
+    /// Queue worker processes.
     pub queue: usize,
-    /// Run one `schedule:work`.
+    /// Run one scheduler.
     pub schedule: bool,
     pub env: Vec<(String, String)>,
+    /// The web server's arguments, with `{host}` and `{port}` still in them.
+    pub args: Vec<String>,
+    /// The variables the web server is told its address in; `None`: not told that way.
+    pub host_env: Option<String>,
+    pub port_env: Option<String>,
+    /// What the probe and the health check ask, e.g. `/up`.
+    pub health_path: String,
+    /// A queue worker's and the scheduler's arguments, e.g. `["queue:work"]`.
+    pub queue_command: Vec<String>,
+    pub schedule_command: Vec<String>,
     /// Commands run with the new binary before it serves, e.g. `["migrate", "--force"]`.
     pub release: Vec<Vec<String>>,
     pub ready_timeout: Duration,
@@ -338,10 +350,17 @@ enum Role {
 }
 
 impl Role {
-    fn command(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Role::Queue => "queue:work",
-            Role::Schedule => "schedule:work",
+            Role::Queue => "queue",
+            Role::Schedule => "schedule",
+        }
+    }
+
+    fn args(self, app: &App) -> &[String] {
+        match self {
+            Role::Queue => &app.queue_command,
+            Role::Schedule => &app.schedule_command,
         }
     }
 }
@@ -642,7 +661,7 @@ impl Running {
         let args = self.app.release[idx].clone();
         tracing::info!(app = %self.app.name, dir = %dir.display(), command = %args.join(" "),
             "release command starting");
-        match spawn(&self.app, &dir, &args, None) {
+        match spawn(&self.app, &dir, &args, None, "release") {
             Ok(pid) => {
                 self.rollout = Some(Rollout {
                     why,
@@ -662,13 +681,15 @@ impl Running {
             Ok(p) => p,
             Err(e) => return self.fail(format!("no free loopback port: {e}")),
         };
-        match spawn(&self.app, &dir, &[], Some(port)) {
+        let args = web_args(&self.app.args, port);
+        match spawn(&self.app, &dir, &args, Some(port), "web") {
             Ok(pid) => {
                 tracing::info!(app = %self.app.name, pid, port, dir = %dir.display(),
-                    "starting; waiting for /up");
+                    path = %self.app.health_path, "starting; waiting for it to answer");
                 let probe = Arc::new(AtomicU8::new(PROBING));
                 let deadline = Instant::now() + self.app.ready_timeout;
-                spawn_probe(port, self.app.probe_host.clone(), probe.clone(), deadline);
+                let at = Target::of(&self.app, port);
+                spawn_probe(at, probe.clone(), deadline);
                 self.rollout = Some(Rollout {
                     why,
                     dir,
@@ -839,7 +860,11 @@ impl Running {
                     if stopping {
                         self.rollout = None;
                     } else {
-                        let msg = format!("exited before /up answered ({})", describe(status));
+                        let msg = format!(
+                            "exited before {} answered ({})",
+                            self.app.health_path,
+                            describe(status)
+                        );
                         self.fail(msg);
                     }
                     return true;
@@ -881,7 +906,7 @@ impl Running {
             if lived >= HEALTHY_AFTER {
                 w.delay = Duration::from_secs(1);
             }
-            tracing::warn!(app = %self.app.name, pid, command = w.role.command(),
+            tracing::warn!(app = %self.app.name, pid, role = w.role.name(),
                 status = %describe(status), retry_in = ?w.delay, "exited; restarting");
             w.retry_at = Some(now + w.delay);
             w.delay = (w.delay * 2).min(DELAY_MAX);
@@ -953,7 +978,8 @@ impl Running {
                     killed_at: None,
                 });
                 let msg = format!(
-                    "did not answer /up within {}s",
+                    "did not answer {} within {}s",
+                    self.app.health_path,
                     self.app.ready_timeout.as_secs()
                 );
                 self.fail(msg);
@@ -972,17 +998,17 @@ impl Running {
             for w in &mut self.workers {
                 if w.pid == 0 && w.retry_at.is_some_and(|t| now >= t) {
                     w.retry_at = None;
-                    let args = [w.role.command().to_string()];
-                    match spawn(&self.app, dir, &args, None) {
+                    let args = w.role.args(&self.app);
+                    match spawn(&self.app, dir, args, None, w.role.name()) {
                         Ok(pid) => {
                             w.pid = pid;
                             w.since = now;
-                            tracing::info!(app = %self.app.name, pid, command = w.role.command(),
-                                "started");
+                            tracing::info!(app = %self.app.name, pid, role = w.role.name(),
+                                command = %args.join(" "), "started");
                         }
                         Err(e) => {
-                            tracing::error!(app = %self.app.name, command = w.role.command(),
-                                error = %e, "could not start");
+                            tracing::error!(app = %self.app.name, role = w.role.name(),
+                                command = %args.join(" "), error = %e, "could not start");
                             w.retry_at = Some(now + w.delay);
                             w.delay = (w.delay * 2).min(DELAY_MAX);
                         }
@@ -1020,18 +1046,20 @@ impl Running {
             } else if busy {
                 tracing::warn!(app = %self.app.name, pid, port,
                     timeout_secs = h.timeout.as_secs(),
-                    "/up did not answer, but the server is answering requests: busy, not hung");
+                    path = %self.app.health_path,
+                    "no answer, but the server is answering requests: busy, not hung");
                 self.unanswered = 0;
             } else if answered {
                 if self.unanswered > 0 {
-                    tracing::info!(app = %self.app.name, pid, port, "/up answers again");
+                    tracing::info!(app = %self.app.name, pid, port, path = %self.app.health_path,
+                        "answers again");
                 }
                 self.unanswered = 0;
             } else {
                 self.unanswered += 1;
                 tracing::warn!(app = %self.app.name, pid, port, unanswered = self.unanswered,
                     of = h.failures, timeout_secs = h.timeout.as_secs(),
-                    "/up did not answer");
+                    path = %self.app.health_path, "no answer");
                 if self.unanswered >= h.failures && self.rollout.is_some() {
                     // A deploy is under way and will replace it; should the deploy fail,
                     // `fail` replaces it with its own build. Not a replacement's: that
@@ -1048,8 +1076,8 @@ impl Running {
                     self.unanswered = 0;
                     self.hangs += 1;
                     let msg = format!(
-                        "server stopped answering /up ({} checks in a row); replaced",
-                        h.failures
+                        "server stopped answering {} ({} checks in a row); replaced",
+                        self.app.health_path, h.failures
                     );
                     tracing::error!(app = %self.app.name, pid, port,
                         "application server is running but stopped answering /up; \
@@ -1065,7 +1093,7 @@ impl Running {
             self.next_check = now + h.interval;
             let result = Arc::new(AtomicU8::new(ASKING));
             let answers = answers(self.app.slot);
-            if spawn_check(port, self.app.probe_host.clone(), result.clone(), h.timeout) {
+            if spawn_check(Target::of(&self.app, port), result.clone(), h.timeout) {
                 self.check = Some(Check {
                     port,
                     result,
@@ -1168,8 +1196,23 @@ fn free_port_in(lo: u16, hi: u16, next: &AtomicUsize) -> std::io::Result<u16> {
     ))
 }
 
-/// Start one of the application's processes in `dir`. `port` makes it the HTTP server.
-fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::Result<i32> {
+/// The web server's arguments for `port`: `{host}` and `{port}` filled in.
+fn web_args(args: &[String], port: u16) -> Vec<String> {
+    let port = port.to_string();
+    args.iter()
+        .map(|a| a.replace("{host}", "127.0.0.1").replace("{port}", &port))
+        .collect()
+}
+
+/// Start one of the application's processes in `dir`. `port` makes it the HTTP server;
+/// `role` names it in its log lines.
+fn spawn(
+    app: &App,
+    dir: &Path,
+    args: &[String],
+    port: Option<u16>,
+    role: &str,
+) -> std::io::Result<i32> {
     use std::os::unix::process::CommandExt;
     let mut c = std::process::Command::new(dir.join(&app.command));
     c.args(args)
@@ -1183,8 +1226,12 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
         c.env(k, v);
     }
     if let Some(p) = port {
-        c.env("SERVER_HOST", "127.0.0.1")
-            .env("SERVER_PORT", p.to_string());
+        if let Some(k) = &app.host_env {
+            c.env(k, "127.0.0.1");
+        }
+        if let Some(k) = &app.port_env {
+            c.env(k, p.to_string());
+        }
     }
     // Built here, entered by the child: kept open until the child has exec'd.
     let ruleset = child_ruleset(app, dir)?;
@@ -1231,7 +1278,7 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
     drop(ruleset);
     let pid = child.id() as i32;
     if let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) {
-        let prefix = format!("{} {}[{pid}] | ", app.name, role(args, port));
+        let prefix = format!("{} {role}[{pid}] | ", app.name);
         let relayed = relay(out, prefix.clone(), false).and_then(|_| relay(err, prefix, true));
         if let Err(e) = relayed {
             // Nobody would read what it writes: it would block on a full pipe, or die of
@@ -1245,16 +1292,6 @@ fn spawn(app: &App, dir: &Path, args: &[String], port: Option<u16>) -> std::io::
     // The master's waitpid loop reaps it; the handle owns nothing else that needs closing.
     drop(child);
     Ok(pid)
-}
-
-/// What a process of the application is, for its log lines.
-fn role(args: &[String], port: Option<u16>) -> &'static str {
-    match (port, args.first().map(String::as_str)) {
-        (Some(_), _) => "web",
-        (None, Some("queue:work")) => "queue",
-        (None, Some("schedule:work")) => "schedule",
-        _ => "release",
-    }
 }
 
 /// The longest line passed on whole: a longer one is split, each piece with the prefix.
@@ -1325,20 +1362,22 @@ fn child_ruleset(app: &App, dir: &Path) -> std::io::Result<Option<std::os::fd::O
 /// Ask `/up` until it answers below 500, the deadline passes, or the master cancels.
 /// Any answer below 500 means the server is up and routing: a 404 (no `/up` route) or a
 /// 400 from a trusted-host check is the application speaking, not a failure to start.
-fn spawn_probe(port: u16, host: String, flag: Arc<AtomicU8>, deadline: Instant) {
+fn spawn_probe(at: Target, flag: Arc<AtomicU8>, deadline: Instant) {
     let spawned = std::thread::Builder::new()
         .name("askr-app-probe".into())
         .spawn(move || {
             while flag.load(Ordering::SeqCst) == PROBING && Instant::now() < deadline {
-                if let Some(status) = probe_once(
-                    port,
-                    &host,
-                    Duration::from_millis(500),
-                    Duration::from_secs(2),
-                ) {
+                if let Some(status) =
+                    probe_once(&at, Duration::from_millis(500), Duration::from_secs(2))
+                {
                     if status < 500 {
                         if status != 200 {
-                            tracing::info!(port, status, "/up answered {status}; taking it as up");
+                            tracing::info!(
+                                port = at.port,
+                                status,
+                                "{} answered {status}; taking it as up",
+                                at.path
+                            );
                         }
                         let _ = flag.compare_exchange(
                             PROBING,
@@ -1353,17 +1392,17 @@ fn spawn_probe(port: u16, host: String, flag: Arc<AtomicU8>, deadline: Instant) 
             }
         });
     if let Err(e) = spawned {
-        tracing::error!(error = %e, "could not start the /up probe");
+        tracing::error!(error = %e, "could not start the probe");
     }
 }
 
 /// One check of the serving server: any status line is an answer — a `500` included,
 /// since a server that says the database is down is not hung — and silence is not.
-fn spawn_check(port: u16, host: String, result: Arc<AtomicU8>, timeout: Duration) -> bool {
+fn spawn_check(at: Target, result: Arc<AtomicU8>, timeout: Duration) -> bool {
     let spawned = std::thread::Builder::new()
         .name("askr-app-health".into())
         .spawn(move || {
-            let answer = probe_once(port, &host, timeout, timeout);
+            let answer = probe_once(&at, timeout, timeout);
             let _ = result.compare_exchange(
                 ASKING,
                 if answer.is_some() { ANSWERED } else { SILENT },
@@ -1375,20 +1414,39 @@ fn spawn_check(port: u16, host: String, result: Arc<AtomicU8>, timeout: Duration
         Ok(_) => true,
         Err(e) => {
             // Not the application's fault: no check, rather than one that counts against it.
-            tracing::warn!(error = %e, "could not start the /up check");
+            tracing::warn!(error = %e, "could not start the health check");
             false
         }
     }
 }
 
-fn probe_once(port: u16, host: &str, connect: Duration, read: Duration) -> Option<u16> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+/// Where a probe or a check asks: the server's port, the `Host` that satisfies its
+/// trusted-host check, and `health_path`.
+struct Target {
+    port: u16,
+    host: String,
+    path: String,
+}
+
+impl Target {
+    fn of(app: &App, port: u16) -> Target {
+        Target {
+            port,
+            host: app.probe_host.clone(),
+            path: app.health_path.clone(),
+        }
+    }
+}
+
+fn probe_once(at: &Target, connect: Duration, read: Duration) -> Option<u16> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, at.port));
     let mut s = TcpStream::connect_timeout(&addr, connect).ok()?;
     s.set_read_timeout(Some(read)).ok()?;
     s.set_write_timeout(Some(read)).ok()?;
     write!(
         s,
-        "GET /up HTTP/1.1\r\nHost: {host}\r\nUser-Agent: askr\r\nConnection: close\r\n\r\n"
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: askr\r\nConnection: close\r\n\r\n",
+        at.path, at.host
     )
     .ok()?;
     let mut buf = [0u8; 32];
@@ -1446,6 +1504,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_web_server_s_arguments_carry_its_address() {
+        let args: Vec<String> = ["serve", "-addr", "{host}:{port}", "--port={port}"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            web_args(&args, 41234),
+            ["serve", "-addr", "127.0.0.1:41234", "--port=41234"]
+        );
+        assert!(web_args(&[], 1).is_empty());
+    }
 
     #[test]
     fn the_status_line_is_read_from_the_first_bytes() {

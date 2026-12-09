@@ -24,6 +24,7 @@ requests against it, eliminating per-request framework bootstrap.
 | [Hosting multiple domains](HOSTING.md) | Virtual hosts (`[[site]]`), redirects (www→apex, http→https), multi-domain TLS. |
 | [Stability & compatibility](STABILITY.md) | The 1.0 compatibility contract: stable surfaces + deprecation policy. |
 | [**Laravel setup**](LARAVEL.md) | **Recommended Laravel guide** — `composer require kwhorne/askr-laravel`, `.env`, runner scripts, queue/scheduler/broadcasting, durable L2, production checklist. |
+| [Go](GO.md) | Go binaries that are their own HTTP server, run by Askr: how they are started and asked (`args`, `port_env`, `health_path`), shutdown, egress, sandbox. |
 | [Laravel Rust](LARAVEL-RUST.md) | Laravel Rust binaries: Askr in front of one (`upstream`), or running it (`[site.app]`) with zero-downtime deploys, queue workers, scheduler, hang detection, sandbox and Pusher. |
 | [Worker mode](WORKER_MODE.md) | Boot-once-serve-many, the Laravel worker script, per-request state reset, writing your own worker. |
 | [Power features](FEATURES.md) | Response cache + tag invalidation, coalescing, Pusher WS, `askr_defer`, CoW autoscaling, record/replay, fork test runner. |

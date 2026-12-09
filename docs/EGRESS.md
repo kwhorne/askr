@@ -147,6 +147,10 @@ $answer = Http::baseUrl(config('services.openai.url'))
 No `withToken()`: Askr adds the key. In local development without Askr, set `OPENAI_URL`
 to the API itself and add the token there, or run Askr locally with the same route.
 
+An [application Askr runs](LARAVEL-RUST.md#let-askr-run-it) is told where the proxy is:
+`ASKR_EGRESS_URL` is `http://127.0.0.1:9180`, or `unix:/run/askr/egress.sock` on a socket.
+See [Go](GO.md#calling-apis-through-the-egress-proxy) for a client that dials either.
+
 Over a unix socket (`listen = "unix:/run/askr/egress.sock"`), tell curl where the
 socket is. The host in the URL is then ignored:
 
