@@ -7032,6 +7032,281 @@ listen = "127.0.0.1:{ADMIN}"
     drop(target);
 }
 
+// --- [server.app]: a Go application -----------------------------------------------------
+
+/// The Go application in `tests/fixtures/goapp`, built once for the run. `None` without a
+/// Go toolchain, unless `ASKR_E2E_GO` is set (CI), where a missing one is a failure.
+fn go_app() -> Option<PathBuf> {
+    static BUILT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let have = Command::new("go")
+                .arg("version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !have {
+                assert!(
+                    std::env::var_os("ASKR_E2E_GO").is_none(),
+                    "ASKR_E2E_GO is set, and there is no go on PATH"
+                );
+                return None;
+            }
+            let out = unique_dir("go-build").join("goapp");
+            let built = Command::new("go")
+                .args(["build", "-trimpath", "-o"])
+                .arg(&out)
+                .arg(".")
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/goapp"))
+                .env("CGO_ENABLED", "0")
+                .env("GOTOOLCHAIN", "local")
+                .output()
+                .unwrap();
+            assert!(
+                built.status.success(),
+                "go build failed:\n{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+            Some(out)
+        })
+        .clone()
+}
+
+/// A release of the Go application at `version`, as `releases/{version}/app`.
+fn go_release(app: &std::path::Path, bin: &std::path::Path, version: &str) -> PathBuf {
+    let rel = app.join("releases").join(version);
+    std::fs::create_dir_all(rel.join("public")).unwrap();
+    std::fs::create_dir_all(rel.join("storage")).unwrap();
+    std::fs::write(rel.join("public/robots.txt"), "static\n").unwrap();
+    std::fs::write(rel.join("version"), version).unwrap();
+    std::fs::copy(bin, rel.join("app")).unwrap();
+    rel
+}
+
+/// A Go `net/http` server, run by Askr with the keys an application other than Laravel
+/// Rust needs: told its address in `-addr {host}:{port}` and in `HOST`/`PORT`, asked
+/// `/healthz` (its `/up` is a 500), with a queue worker and a release command of its own.
+/// It is told where `[egress]` listens, its answers are read by the output guard, and a
+/// deploy finishes the request it holds before the old build exits.
+#[test]
+fn a_go_application_runs_behind_askr() {
+    let Some(bin) = go_app() else {
+        eprintln!("skipped: needs go for the Go application (set ASKR_E2E_GO to require it)");
+        return;
+    };
+    const SECRET: &str = "whsec_given_by_askr_config_0123";
+    let dir = unique_dir("go-app");
+    let app = dir.join("app");
+    // Outside the builds, so both write to it: under sandbox_write too.
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+    let log = dir.join("logs/go.log");
+    go_release(&app, &bin, "1");
+    go_release(&app, &bin, "2");
+    point_current(&app, "1");
+    std::fs::create_dir_all(dir.join("keys")).unwrap();
+    std::fs::write(dir.join("keys/k"), "sk-test").unwrap();
+    let egress = free_port();
+    // Landlock is Linux's: elsewhere the keys would only be warned about.
+    let sandbox = if cfg!(target_os = "linux") {
+        format!(
+            "sandbox_write = [\"storage\", \"{}\"]",
+            dir.join("logs").display()
+        )
+    } else {
+        String::new()
+    };
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+output_guard = true
+
+[server.app]
+command = "app"
+args = ["serve", "-addr", "{host}:{port}"]
+host_env = "HOST"
+port_env = "PORT"
+health_path = "/healthz"
+queue = 1
+queue_command = "work"
+release = ["migrate"]
+drain = 5
+env = { GO_LOG = "{LOG}", STRIPE_WEBHOOK_SECRET = "{SECRET}" }
+{SANDBOX}
+
+[egress]
+listen = "127.0.0.1:{EGRESS}"
+
+[[egress.route]]
+name = "api"
+target = "https://api.example.com"
+secret_file = "{KEYS}/k"
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LOG}", log.to_str().unwrap())
+        .replace("{SECRET}", SECRET)
+        .replace("{SANDBOX}", &sandbox)
+        .replace("{EGRESS}", &egress.to_string())
+        .replace("{KEYS}", dir.join("keys").to_str().unwrap()),
+    );
+
+    let r = get(s.port, "/");
+    assert_eq!(
+        r.status,
+        200,
+        "{}\n{}\n{}",
+        r.body,
+        fake_log(&log),
+        s.log_contents()
+    );
+    assert!(r.body.starts_with("go version=1"), "{}", r.body);
+    let first_pid = pid_in(&r.body);
+    assert_eq!(get(s.port, "/robots.txt").body, "static\n");
+    wait_for("the queue worker", Duration::from_secs(5), || {
+        fake_log(&log).contains("work 1 ")
+    });
+    let l = fake_log(&log);
+    assert!(
+        l.find("migrate 1").unwrap() < l.find("serve 1").unwrap(),
+        "release before serve:\n{l}"
+    );
+    assert!(l.contains("healthz 1"), "asked health_path:\n{l}");
+
+    assert_eq!(
+        get(s.port, "/env/ASKR_EGRESS_URL").body,
+        format!("http://127.0.0.1:{egress}")
+    );
+    let r = get(s.port, "/env/STRIPE_WEBHOOK_SECRET");
+    assert_eq!(r.status, 500, "the output guard withholds it: {}", r.body);
+    assert!(!r.body.contains(SECRET));
+
+    s.wait_admin();
+    let status: serde_json::Value = serde_json::from_str(&s.admin_status()).unwrap();
+    if status["apps"][0]["sandbox"]["level"] != "none" {
+        // Every thread of the Go runtime, started before main, holds the ruleset.
+        assert_eq!(get(s.port, "/write/storage/x").body, "wrote");
+        assert_eq!(get(s.port, "/write/outside").body, "denied");
+    }
+
+    // A deploy while the old build holds a request: it finishes it, then exits.
+    let port = s.port;
+    let slow = std::thread::spawn(move || get(port, "/slow"));
+    std::thread::sleep(Duration::from_millis(300));
+    point_current(&app, "2");
+    s.signal(libc::SIGHUP);
+    wait_for("version 2", Duration::from_secs(15), || {
+        get(s.port, "/").body.starts_with("go version=2")
+    });
+    let r = slow.join().unwrap();
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (200, "slow done by 1"),
+        "{}",
+        s.log_contents()
+    );
+    wait_for(
+        "the old build to drain and exit",
+        Duration::from_secs(10),
+        || !alive(first_pid),
+    );
+    wait_for(
+        "the queue worker on the new build",
+        Duration::from_secs(10),
+        || {
+            let l = fake_log(&log);
+            l.contains("work 2 ")
+                && l.lines()
+                    .any(|x| x.starts_with("work 1 ") && x.ends_with(" stop"))
+        },
+    );
+    assert!(
+        fake_log(&log).contains(&format!("serve 1 {first_pid} stop")),
+        "the Go server drained on SIGTERM:\n{}",
+        fake_log(&log)
+    );
+}
+
+/// `sandbox_learn` on a Go binary: its runtime's threads exist before `main`, and every
+/// one of them is watched from exec, so what the report suggests is what it did.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_learn_watches_a_go_application() {
+    let Some(bin) = go_app() else {
+        eprintln!("skipped: needs go for the Go application (set ASKR_E2E_GO to require it)");
+        return;
+    };
+    let dir = unique_dir("learn-go");
+    let app = dir.join("app");
+    go_release(&app, &bin, "1");
+    point_current(&app, "1");
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = target.local_addr().unwrap().port();
+    let learned = dir.join("learn.json");
+    let s = Server::start_in(
+        dir.clone(),
+        &[],
+        &r#"
+[server]
+listen = "127.0.0.1:{PORT}"
+root = "{ROOT}/current/public"
+workers = "1"
+sandbox_learn = "{LEARN}"
+
+[server.app]
+command = "app"
+args = ["serve", "-addr", "{host}:{port}"]
+host_env = "HOST"
+port_env = "PORT"
+health_path = "/healthz"
+env = { GO_LOG = "{ROOT}/current/storage/go.log" }
+
+[admin]
+listen = "127.0.0.1:{ADMIN}"
+"#
+        .replace("{LEARN}", learned.to_str().unwrap()),
+    );
+    s.wait_admin();
+    assert_eq!(get(s.port, "/write/public/learned").body, "wrote");
+    assert_eq!(get(s.port, &format!("/dial/{port}")).body, "connected");
+
+    let report = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_askr"))
+            .arg("sandbox-report")
+            .arg(&learned)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    wait_for(
+        "the Go application's connection",
+        Duration::from_secs(15),
+        || learned.exists() && report().contains(&format!("{port} tcp")),
+    );
+    let r = report();
+    let (_, app_part) = r
+        .split_once("\n[server.app]\n")
+        .unwrap_or_else(|| panic!("no [server.app] in\n{r}"));
+    let line = |key: &str| {
+        app_part
+            .lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("no {key} in\n{r}"))
+            .to_string()
+    };
+    let write = line("sandbox_write");
+    assert!(
+        write.contains("\"storage\"") && write.contains("\"public\""),
+        "{r}"
+    );
+    assert!(line("sandbox_connect").contains(&port.to_string()), "{r}");
+    drop(target);
+}
+
 /// `sandbox_hide` for the PHP workers: the hidden directory and other processes'
 /// environments are unreadable, while the application, a shared `.env` it links to and
 /// the rest of the system are not. Linux with Landlock only.
