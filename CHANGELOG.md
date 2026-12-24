@@ -3,7 +3,15 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.15.2 — 2026-12-24
+
+The scheduler no longer crashes on PHP's JIT. Upgrade if you run it with
+`opcache.jit=tracing`, the default in `askr-run.sh`: scheduled tasks could stop for minutes,
+and a task with `withoutOverlapping()` for a day.
+
+The crash was reproduced in the 1.15.1 image on amd64 and arm64 with a real application's
+schedule. With the fix the same schedule ran 270 rounds on each without one. See
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1152) if you run a copy of the script.
 
 ### Fixed
 

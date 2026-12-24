@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.15.1; ARCH=$(uname -m)
+VER=v1.15.2; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.15.1     # or :1.15 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.15.2     # or :1.15 to follow patches
 ```
 
 Pin the **exact** version in production and bump it deliberately. `:1.15` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.15.1-full`) are the same server built with the optional features
+The `-full` tags (`1.15.2-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,21 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.15.2
+
+Worth doing soon if you run the scheduler with `opcache.jit=tracing`, the default in
+`askr-run.sh`. It could crash, and 1.15.1 made each round of it longer.
+
+What can bite you:
+
+- **A copy of the scheduler script is not upgraded with Askr.** If `[scheduler] script`
+  points at your own copy, copy `examples/askr-scheduler.php` again.
+- **A lock from an earlier crash may still be there.** It keeps its task from running until
+  it expires, 24 hours after it was taken by default. `php artisan schedule:clear-cache`
+  removes it. With `CACHE_STORE=askr` a restart has already emptied it.
+- **Scheduled tasks run without the JIT.** A task that computes for a long time in the
+  scheduler's own process may take longer. Queue it instead.
 
 ### To 1.15.1
 
