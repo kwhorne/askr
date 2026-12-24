@@ -4058,6 +4058,111 @@ fn a_reload_replaces_every_worker() {
     );
 }
 
+/// Start a server whose scheduler runs `examples/askr-scheduler.php` every 2 seconds against
+/// a stand-in for Laravel's kernel. `call` is the body of `Kernel::call()`: `$n` counts the
+/// calls in this process from 1, and each call is written to `runs` before it.
+fn scheduler_server(name: &str, call: &str) -> (Server, PathBuf) {
+    let dir = unique_dir(name);
+    let runs = dir.join("runs");
+    let autoload = r#"<?php
+namespace Illuminate\Contracts\Console { interface Kernel {} }
+namespace Symfony\Component\Console\Output {
+    class StreamOutput { public function __construct(public $stream) {} }
+}
+"#;
+    let bootstrap = r#"<?php
+return new class {
+    public function make($abstract) {
+        return new class implements Illuminate\Contracts\Console\Kernel {
+            private int $n = 0;
+            public function bootstrap() {}
+            public function call($command, $parameters, $output) {
+                $n = ++$this->n;
+                file_put_contents('{RUNS}', intdiv(time(), 2) . "\n", FILE_APPEND);
+                {CALL}
+                return 0;
+            }
+        };
+    }
+};
+"#
+    .replace("{RUNS}", runs.to_str().unwrap())
+    .replace("{CALL}", call);
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/askr-scheduler.php"
+    );
+    let base = dir.join("app");
+    let s = Server::start_in_with_env(
+        dir,
+        &[
+            ("index.php", "<?php echo 'ok';"),
+            ("vendor/autoload.php", autoload),
+            ("bootstrap/app.php", &bootstrap),
+        ],
+        &format!(
+            "[server]\nlisten = \"127.0.0.1:{{PORT}}\"\nroot = \"{{ROOT}}\"\nworkers = \"1\"\n\n\
+             [scheduler]\nscript = \"{script}\"\n"
+        ),
+        &[
+            ("ASKR_APP_BASE", base.to_str().unwrap()),
+            ("ASKR_SCHEDULER_INTERVAL", "2"),
+        ],
+    );
+    (s, runs)
+}
+
+/// The intervals the scheduler ran in, once there are `n` of them.
+fn scheduler_runs(runs: &std::path::Path, n: usize) -> Vec<i64> {
+    let read = || -> Vec<i64> {
+        fake_log(runs)
+            .lines()
+            .filter_map(|l| l.parse().ok())
+            .collect()
+    };
+    wait_for("the scheduler's runs", Duration::from_secs(30), || {
+        read().len() >= n
+    });
+    read()
+}
+
+/// `schedule:run` stays until the minute is over when the application has sub-minute tasks,
+/// in the first run of a process, and returns just inside the next minute. The scheduler
+/// slept past that one: one minute in 61, and a nightly backup due on it was never taken.
+#[test]
+fn the_scheduler_serves_the_interval_a_long_run_ended_in() {
+    let (_s, runs) = scheduler_server(
+        "schedlong",
+        "if ($n === 1) { $end = (intdiv(time(), 2) + 1) * 2; while (microtime(true) < $end + 0.05) usleep(10000); }",
+    );
+    let got = scheduler_runs(&runs, 4);
+    assert!(
+        got.windows(2).all(|w| w[1] == w[0] + 1),
+        "an interval was skipped or served twice: {got:?}"
+    );
+}
+
+/// An exception out of `schedule:run` is reported and the scheduler goes on. The report used
+/// a constant that only PHP's CLI has, so it ended the process it was there to save.
+#[test]
+fn the_scheduler_survives_an_exception_and_says_so() {
+    let (s, runs) = scheduler_server(
+        "schedthrow",
+        "if ($n === 2) { throw new TypeError('from the test'); }",
+    );
+    let got = scheduler_runs(&runs, 4);
+    let log = s.log_contents();
+    assert!(
+        log.contains("TypeError escaped schedule:run") && log.contains("from the test"),
+        "the exception was not reported:\n{log}"
+    );
+    assert!(!log.contains("Undefined constant"), "{log}");
+    assert!(
+        got.windows(2).all(|w| w[1] == w[0] + 1),
+        "the exception cost an interval: {got:?}"
+    );
+}
+
 /// Auto-TLS has to be expressible in a config file.
 ///
 /// It used to be CLI-only, and since `--config` is the whole configuration rather than a
