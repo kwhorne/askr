@@ -3,6 +3,25 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Fixed
+
+- **The scheduler missed one minute in 61.** In a new process the first `schedule:run`
+  stays until the minute is over when the application has a sub-minute task, such as
+  `everyThirtySeconds()`. It returned just inside the next minute, and the scheduler then
+  slept past it. The process is replaced every 60 runs, so the missed minute came one
+  minute later each hour. A daily task due on it did not run that day, and nothing was
+  logged. The scheduler now runs at once when the current minute has not been served.
+- **An exception out of `schedule:run` ended the scheduler instead of being reported.** The
+  report used `STDERR`, which only PHP's CLI defines, so writing it raised `Undefined
+  constant "STDERR"`. The same constant is gone from `askr-test.php`.
+
+### Added
+
+- The scheduler says on stderr when a run took so long that whole intervals passed without
+  one.
+
 ## 1.15.0 — 2026-12-09
 
 Follow-ups from a review of 1.14:

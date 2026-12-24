@@ -33,14 +33,40 @@ $kernel->bootstrap();
 
 $output = new StreamOutput(fopen('php://stdout', 'w'));
 
+// Not the STDERR constant: only PHP's CLI defines it, and this runs in the embed SAPI.
+$stderr = fopen('php://stderr', 'w');
+
 $interval = max(1, (int) (getenv('ASKR_SCHEDULER_INTERVAL') ?: 60));
 $maxTicks = max(1, (int) (getenv('ASKR_SCHEDULER_TICKS') ?: 60));
 
-for ($tick = 0; $tick < $maxTicks; $tick++) {
+// The interval served last, counted from the epoch. The one this process starts in counts
+// as served, so a respawn in the middle of a minute does not run that minute twice.
+$served = intdiv(time(), $interval);
+
+for ($tick = 1; ; $tick++) {
     // Align to the interval boundary (like cron's minute boundary at 60s).
-    $now = time();
-    $sleep = $interval - ($now % $interval);
-    sleep($sleep);
+    //
+    // Only while the current interval has been served. `schedule:run` stays until the
+    // minute is over when the application has sub-minute tasks, so it returns just inside
+    // the next one. Sleeping to the boundary after that skipped a whole minute, in every
+    // new process: with the defaults one minute in 61, and a daily task on that minute did
+    // not run that day.
+    while (($now = intdiv(time(), $interval)) === $served) {
+        sleep($interval - (time() % $interval));
+    }
+
+    // A run that took several intervals leaves some that nothing can serve afterwards. Said
+    // out loud, because a task that was due in one of them did not run.
+    if ($now - $served > 1) {
+        fwrite($stderr, sprintf(
+            "askr-scheduler: %d interval(s) of %ds passed without a run, before %s\n",
+            $now - $served - 1,
+            $interval,
+            gmdate('Y-m-d H:i:s\Z', $now * $interval)
+        ));
+    }
+
+    $served = $now;
 
     // Why this is wrapped.
     //
@@ -63,7 +89,7 @@ for ($tick = 0; $tick < $maxTicks; $tick++) {
         // Belt and braces: the declared return type makes a non-int impossible in theory,
         // and the whole reason for this block is that something impossible happened.
         if (! is_int($rc)) {
-            fwrite(STDERR, sprintf(
+            fwrite($stderr, sprintf(
                 "askr-scheduler: schedule:run returned %s, expected int%s\n",
                 get_debug_type($rc),
                 is_object($rc) ? ' (' . $rc::class . ')' : ''
@@ -73,7 +99,7 @@ for ($tick = 0; $tick < $maxTicks; $tick++) {
         // Class, message, and origin — the three things missing when this was investigated
         // from a bare log line. Scheduled events have already run by this point; say so, so
         // the next person does not start by looking for lost work.
-        fwrite(STDERR, sprintf(
+        fwrite($stderr, sprintf(
             "askr-scheduler: %s escaped schedule:run at %s:%d — %s\n" .
             "askr-scheduler:   scheduled events had already run; this is the return path, " .
             "not the work. Continuing.\n",
@@ -82,6 +108,14 @@ for ($tick = 0; $tick < $maxTicks; $tick++) {
             $e->getLine(),
             $e->getMessage()
         ));
+    }
+
+    // Recycle, but not with an interval waiting: the next process would count it as served.
+    // Twice the ticks is the limit, for a schedule that is always late.
+    $waiting = intdiv(time(), $interval) !== $served;
+
+    if ($tick >= $maxTicks && (! $waiting || $tick >= 2 * $maxTicks)) {
+        break;
     }
 }
 

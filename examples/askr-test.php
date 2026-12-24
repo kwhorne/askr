@@ -21,14 +21,15 @@ $base = getenv('ASKR_APP_BASE') ?: getcwd();
 $file = getenv('ASKR_TEST_FILE');
 
 if (!$file || !is_file($file)) {
-    fwrite(STDERR, "askr-test: ASKR_TEST_FILE not set or missing\n");
+    // Not the STDERR constant: only PHP's CLI defines it, and this runs in the embed SAPI.
+    file_put_contents('php://stderr', "askr-test: ASKR_TEST_FILE not set or missing\n");
     exit(2);
 }
 
 require $base . '/vendor/autoload.php';
 
 if (!class_exists(\PHPUnit\TextUI\Application::class)) {
-    fwrite(STDERR, "askr-test: PHPUnit not found (composer require --dev phpunit/phpunit)\n");
+    file_put_contents('php://stderr', "askr-test: PHPUnit not found (composer require --dev phpunit/phpunit)\n");
     exit(2);
 }
 
