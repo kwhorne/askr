@@ -681,7 +681,7 @@ fn client() -> anyhow::Result<Client> {
         .get()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("the root certificates were not loaded before the fork"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)

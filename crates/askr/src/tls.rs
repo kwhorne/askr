@@ -49,11 +49,22 @@ pub fn self_signed(hosts: &[String]) -> anyhow::Result<TlsAcceptor> {
     from_parts(vec![cert_der], key_der)
 }
 
+/// The cryptography behind every TLS configuration in Askr: ring.
+///
+/// In one place, because rustls 0.23.48 deprecated this function for its lack of
+/// post-quantum key exchange. TLS works as before; moving to another provider is a decision
+/// of its own, and this is where it would be made.
+#[allow(deprecated)]
+pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn from_parts(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> anyhow::Result<TlsAcceptor> {
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("building rustls server config")?;
