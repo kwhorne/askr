@@ -136,6 +136,12 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Clippy compiles the feature-gated code but runs none of it. The SQLite queue, cache
+      # and broadcast backends have unit tests that nothing ran, so an update of rusqlite
+      # was green without one query being made.
+      - name: test (unit, optional features)
+        run: cargo test -p askr --bin askr --features "sql-backend observ otel http3"
+
       - name: release build
         run: cargo build --release
 

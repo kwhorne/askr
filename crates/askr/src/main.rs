@@ -552,7 +552,7 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     // instant-acme pulls in aws-lc-rs while our TLS uses ring, so rustls can no
     // longer auto-select a provider — pin ring process-wide (matches our stack).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::provider().install_default();
 
     tracing_subscriber::fmt()
         .with_env_filter(
