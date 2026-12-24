@@ -3,6 +3,20 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Fixed
+
+- **The scheduler crashed now and then, and a task could stop for a day.** With
+  `opcache.jit=tracing`, which `askr-run.sh` sets, PHP 8.5.12 corrupts return values in the
+  scheduler's process once `schedule:run` has become hot. No scheduled task ran while that
+  lasted, and then the process crashed. A crash during a task left its
+  `withoutOverlapping()` lock behind, so that task was skipped until the lock expired, 24
+  hours by default. The scheduler now turns the JIT off for its own process. Web and queue
+  workers keep it.
+- **The scheduler's report of an exception said that no work was lost.** That was wrong:
+  the tasks due in that interval may not have run, and it says so now.
+
 ## 1.15.1 — 2026-12-24
 
 A fix for the scheduler script, `examples/askr-scheduler.php`, which skipped one minute in

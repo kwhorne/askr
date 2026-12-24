@@ -16,6 +16,16 @@
 
 use Symfony\Component\Console\Output\StreamOutput;
 
+// No JIT in this process.
+//
+// With `opcache.jit=tracing`, PHP 8.5.12 corrupts return values here once `schedule:run` has
+// become hot: a stray object comes back where a command returned nothing. While that lasts no
+// scheduled task runs, and some minutes later the process crashes. A crash during a task
+// leaves its `withoutOverlapping()` lock behind, so the task is skipped until the lock
+// expires, a day by default. This is one process that sleeps nearly all the time, so it has
+// nothing to gain from the JIT. Silenced because PHP warns when the JIT is already off.
+@ini_set('opcache.jit', 'off');
+
 // The embed SAPI has no CLI argv/$_SERVER; Symfony Console reads a few of these
 // (e.g. DumpCompletionCommand uses $_SERVER['PHP_SELF']). Provide sane values.
 $_SERVER['PHP_SELF'] = $_SERVER['SCRIPT_NAME'] = $_SERVER['SCRIPT_FILENAME'] = 'artisan';
@@ -68,26 +78,14 @@ for ($tick = 1; ; $tick++) {
 
     $served = $now;
 
-    // Why this is wrapped.
-    //
-    // A TypeError has been seen escaping `schedule:run` in production — six times over
-    // three days, always in the second after a scheduled job ran, then nothing for
-    // 22 hours across two restarts and an upgrade. The events themselves had already run:
-    // the failure is on the way out, not on the way in, so no work was lost.
-    //
-    // The cause is not known. `Kernel::call()` is declared `: int`, so the TypeError is
-    // thrown inside Laravel as it returns, and the offending value never reaches us —
-    // which is why the message below records the exception rather than the return value.
-    // It is all that can be observed from here.
-    //
-    // Catching matters for its own sake regardless: uncaught, this ends the process, the
-    // supervisor respawns it, and the scheduler misses the boundary it was sleeping for.
-    // A cosmetic error should not cost a tick.
+    // An exception here has escaped `schedule:run` itself: a task that fails is caught and
+    // reported by Laravel. Uncaught, it would end the process, and the supervisor's respawn
+    // costs the minute that is running. So it is reported, and the next interval tried.
     try {
         $rc = $kernel->call('schedule:run', [], $output);
 
-        // Belt and braces: the declared return type makes a non-int impossible in theory,
-        // and the whole reason for this block is that something impossible happened.
+        // The declared return type makes a non-int impossible, unless PHP itself is at fault,
+        // which it has been.
         if (! is_int($rc)) {
             fwrite($stderr, sprintf(
                 "askr-scheduler: schedule:run returned %s, expected int%s\n",
@@ -96,13 +94,10 @@ for ($tick = 1; ; $tick++) {
             ));
         }
     } catch (\Throwable $e) {
-        // Class, message, and origin — the three things missing when this was investigated
-        // from a bare log line. Scheduled events have already run by this point; say so, so
-        // the next person does not start by looking for lost work.
+        // It cannot be told from here which tasks ran, so the message does not claim to know.
         fwrite($stderr, sprintf(
             "askr-scheduler: %s escaped schedule:run at %s:%d — %s\n" .
-            "askr-scheduler:   scheduled events had already run; this is the return path, " .
-            "not the work. Continuing.\n",
+            "askr-scheduler:   tasks due in this interval may not have run. Continuing.\n",
             $e::class,
             $e->getFile(),
             $e->getLine(),
