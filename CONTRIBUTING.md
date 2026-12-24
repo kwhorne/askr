@@ -38,6 +38,9 @@ cargo test --workspace          # unit tests + the end-to-end suite
 for f in sql-backend observ otel http3 "sql-backend observ otel http3"; do
   cargo clippy --workspace --all-targets --features "$f" -- -D warnings
 done
+
+# Their unit tests, such as those of the SQLite backends:
+cargo test -p askr --bin askr --features "sql-backend observ otel http3"
 ```
 
 ### The end-to-end suite
