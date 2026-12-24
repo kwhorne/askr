@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.15.0; ARCH=$(uname -m)
+VER=v1.15.1; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.15.0     # or :1.15 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.15.1     # or :1.15 to follow patches
 ```
 
 Pin the **exact** version in production and bump it deliberately. `:1.15` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.15.0-full`) are the same server built with the optional features
+The `-full` tags (`1.15.1-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -130,6 +130,19 @@ it means we added something that isn't additive.
 ## Version-by-version notes
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
+
+### To 1.15.1
+
+What can bite you:
+
+- **A copy of the scheduler script is not upgraded with Askr.** If `[scheduler] script`
+  points at your own copy, as [Laravel](LARAVEL.md) suggests, copy
+  `examples/askr-scheduler.php` again. A path under `/opt/askr/examples` needs nothing.
+- **Daily tasks that were now and then skipped will run every day.** The scheduler missed
+  one minute in 61 when the application had a sub-minute task.
+- **New lines on stderr.** The scheduler says when a run took so long that whole intervals
+  passed without one, and an exception out of `schedule:run` is reported instead of ending
+  the process.
 
 ### To 1.15.0
 

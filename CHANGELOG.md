@@ -3,7 +3,15 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.15.1 — 2026-12-24
+
+A fix for the scheduler script, `examples/askr-scheduler.php`, which skipped one minute in
+61 for an application with sub-minute tasks. If a nightly job has been missing now and then,
+this is a likely reason.
+
+The old and the new script ran side by side in the 1.15.0 image against Laravel 13: the old
+one skipped a minute, the new one did not. Two end-to-end tests cover the fixes. See
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1151) if you run a copy of the script.
 
 ### Fixed
 
