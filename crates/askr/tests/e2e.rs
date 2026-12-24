@@ -4058,6 +4058,10 @@ fn a_reload_replaces_every_worker() {
     );
 }
 
+/// Prints whether the JIT is on in the process that runs it.
+const JIT_STATE: &str = "<?php echo 'jit=', \
+    (opcache_get_status(false)['jit']['on'] ?? false) ? 'on' : 'off';";
+
 /// Start a server whose scheduler runs `examples/askr-scheduler.php` every 2 seconds against
 /// a stand-in for Laravel's kernel. `call` is the body of `Kernel::call()`: `$n` counts the
 /// calls in this process from 1, and each call is written to `runs` before it.
@@ -4096,7 +4100,7 @@ return new class {
     let s = Server::start_in_with_env(
         dir,
         &[
-            ("index.php", "<?php echo 'ok';"),
+            ("index.php", JIT_STATE),
             ("vendor/autoload.php", autoload),
             ("bootstrap/app.php", &bootstrap),
         ],
@@ -4107,6 +4111,12 @@ return new class {
         &[
             ("ASKR_APP_BASE", base.to_str().unwrap()),
             ("ASKR_SCHEDULER_INTERVAL", "2"),
+            // As in production: `askr-run.sh` starts PHP with the tracing JIT.
+            (
+                "ASKR_PHP_INI",
+                "opcache.enable=1\nopcache.enable_cli=1\nopcache.jit=tracing\n\
+                 opcache.jit_buffer_size=16M",
+            ),
         ],
     );
     (s, runs)
@@ -4140,6 +4150,29 @@ fn the_scheduler_serves_the_interval_a_long_run_ended_in() {
         got.windows(2).all(|w| w[1] == w[0] + 1),
         "an interval was skipped or served twice: {got:?}"
     );
+}
+
+/// PHP 8.5.12's tracing JIT corrupts return values in the scheduler's process, which then
+/// runs nothing and crashes, leaving `withoutOverlapping()` locks behind. The web workers
+/// keep the JIT; the scheduler turns it off for itself.
+#[test]
+fn the_scheduler_runs_without_the_jit() {
+    let (s, runs) = scheduler_server(
+        "schedjit",
+        "ob_start(); require getenv('ASKR_APP_BASE') . '/index.php'; \
+         file_put_contents('php://stderr', 'scheduler ' . ob_get_clean() . \"\\n\");",
+    );
+    assert_eq!(
+        get(s.port, "/").body,
+        "jit=on",
+        "the JIT is not on for the web workers, so this test proves nothing"
+    );
+    scheduler_runs(&runs, 1);
+    wait_for("the scheduler's JIT state", Duration::from_secs(5), || {
+        s.log_contents().contains("scheduler jit=")
+    });
+    let log = s.log_contents();
+    assert!(log.contains("scheduler jit=off"), "{log}");
 }
 
 /// An exception out of `schedule:run` is reported and the scheduler goes on. The report used
