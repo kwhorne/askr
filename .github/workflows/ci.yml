@@ -210,3 +210,8 @@ jobs:
 
       - name: Serve a real Laravel app
         run: ./scripts/laravel-smoke.sh --binary target/debug/askr --create
+
+      # Four to five minutes of waiting for real minutes to pass, in the job that has them
+      # to spare: build-and-test takes longer.
+      - name: Run a real Laravel schedule
+        run: ./scripts/scheduler-smoke.sh --binary target/debug/askr
