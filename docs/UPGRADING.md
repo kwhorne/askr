@@ -40,7 +40,7 @@ download arrived intact, not proof of who produced it.
 Verify it yourself if you'd rather not trust the updater:
 
 ```bash
-VER=v1.15.2; ARCH=$(uname -m)
+VER=v1.15.3; ARCH=$(uname -m)
 BASE=https://github.com/kwhorne/askr/releases/download/$VER
 TARBALL=askr-${VER#v}-linux-$ARCH.tar.gz
 
@@ -56,14 +56,14 @@ gh attestation verify $TARBALL --repo kwhorne/askr
 ### Docker
 
 ```bash
-docker pull ghcr.io/kwhorne/askr:1.15.2     # or :1.15 to follow patches
+docker pull ghcr.io/kwhorne/askr:1.15.3     # or :1.15 to follow patches
 ```
 
 Pin the **exact** version in production and bump it deliberately. `:1.15` follows
 patch releases, `:latest` follows everything — convenient for a laptop, surprising
 on a server at 3am.
 
-The `-full` tags (`1.15.2-full`) are the same server built with the optional features
+The `-full` tags (`1.15.3-full`) are the same server built with the optional features
 compiled in: `sql-backend`, `observ`, `otel`, `http3`. If you use any of those, stay
 on `-full`.
 
@@ -131,7 +131,9 @@ it means we added something that isn't additive.
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
 
-### To the next release
+### To 1.15.3
+
+Worth doing if you have scheduled tasks that run more often than every minute.
 
 What can bite you:
 

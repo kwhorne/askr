@@ -3,7 +3,14 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.15.3 — 2026-12-25
+
+Sub-minute scheduled tasks run as often as they say. Upgrade if you run the scheduler and
+have any: they ran once a minute.
+
+Checked with real Laravel 11, 12 and 13 applications. See
+[docs/UPGRADING.md](docs/UPGRADING.md#to-1153) if you run a copy of the script, or have
+your cache in the database.
 
 ### Fixed
 
@@ -19,6 +26,14 @@ and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
 - **`scripts/scheduler-smoke.sh`** runs a real Laravel schedule under the scheduler and
   checks when its tasks ran, across a recycle. CI runs it on every change.
+
+### Changed
+
+- **Dependencies brought up to date**, `tokio` 1.55.0 and `rustls` 0.23.49 among them. TLS
+  uses the same provider, ring, and the same protocol versions as before.
+- **The `-full` build has `rusqlite` 0.43.0**, with a newer SQLite and fixes for several
+  use-after-free faults. The unit tests of its SQLite backends now run in CI, which had only
+  compiled them.
 
 ## 1.15.2 — 2026-12-24
 
