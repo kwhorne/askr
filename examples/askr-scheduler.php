@@ -12,8 +12,15 @@
  * (bounding any long-run state drift). Tunables via env:
  *   ASKR_SCHEDULER_INTERVAL   seconds between runs (default 60)
  *   ASKR_SCHEDULER_TICKS      runs before self-recycle (default 60)
+ *
+ * Sub-minute tasks (`everyThirtySeconds()` and the like) repeat within the minute, as under
+ * cron. Two exceptions: with an interval under 60 they run once per interval, and in the
+ * last run before a recycle they run once.
  */
 
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Console\Scheduling\ScheduleRunCommand;
+use Illuminate\Support\Facades\Date;
 use Symfony\Component\Console\Output\StreamOutput;
 
 // No JIT in this process.
@@ -58,9 +65,8 @@ for ($tick = 1; ; $tick++) {
     //
     // Only while the current interval has been served. `schedule:run` stays until the
     // minute is over when the application has sub-minute tasks, so it returns just inside
-    // the next one. Sleeping to the boundary after that skipped a whole minute, in every
-    // new process: with the defaults one minute in 61, and a daily task on that minute did
-    // not run that day.
+    // the next one. Sleeping to the boundary after that would skip a whole minute, and a
+    // daily task on that minute would not run that day.
     while (($now = intdiv(time(), $interval)) === $served) {
         sleep($interval - (time() % $interval));
     }
@@ -82,6 +88,26 @@ for ($tick = 1; ; $tick++) {
     // reported by Laravel. Uncaught, it would end the process, and the supervisor's respawn
     // costs the minute that is running. So it is reported, and the next interval tried.
     try {
+        // `schedule:run` repeats sub-minute tasks until the end of the minute its command
+        // object was made in. Cron makes a new one every minute; Artisan here keeps the
+        // first, so from the second run on that minute was over and nothing was repeated.
+        $command = $app->make(ScheduleRunCommand::class);
+
+        if (property_exists($command, 'startedAt')) {
+            (function () {
+                $this->startedAt = Date::now();
+            })->call($command);
+        }
+
+        // Repeating keeps `schedule:run` until the next minute has begun. The last run must
+        // end inside its own, or the next process counts that new minute as served and it is
+        // skipped. With a shorter interval, every run must.
+        if ($interval < 60 || $tick >= $maxTicks) {
+            foreach ($app->make(Schedule::class)->events() as $event) {
+                $event->repeatSeconds = null;
+            }
+        }
+
         $rc = $kernel->call('schedule:run', [], $output);
 
         // The declared return type makes a non-int impossible, unless PHP itself is at fault,

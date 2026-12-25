@@ -4073,12 +4073,31 @@ namespace Illuminate\Contracts\Console { interface Kernel {} }
 namespace Symfony\Component\Console\Output {
     class StreamOutput { public function __construct(public $stream) {} }
 }
+namespace Illuminate\Support\Facades {
+    class Date { public static function now() { return time(); } }
+}
+namespace Illuminate\Console\Scheduling {
+    class ScheduleRunCommand {
+        protected $startedAt = 0;
+        public function startedAt() { return $this->startedAt; }
+    }
+    class Schedule {
+        public $events = [];
+        public function events() { return $this->events; }
+    }
+}
 "#;
     let bootstrap = r#"<?php
 return new class {
+    private array $made = [];
+    // One object for each, as the container makes them.
     public function make($abstract) {
-        return new class implements Illuminate\Contracts\Console\Kernel {
+        return $this->made[$abstract] ??= interface_exists($abstract) ? $this->kernel() : new $abstract;
+    }
+    private function kernel() {
+        return new class($this) implements Illuminate\Contracts\Console\Kernel {
             private int $n = 0;
+            public function __construct(private $app) {}
             public function bootstrap() {}
             public function call($command, $parameters, $output) {
                 $n = ++$this->n;
@@ -4137,7 +4156,7 @@ fn scheduler_runs(runs: &std::path::Path, n: usize) -> Vec<i64> {
 }
 
 /// `schedule:run` stays until the minute is over when the application has sub-minute tasks,
-/// in the first run of a process, and returns just inside the next minute. The scheduler
+/// and returns just inside the next minute. The scheduler
 /// slept past that one: one minute in 61, and a nightly backup due on it was never taken.
 #[test]
 fn the_scheduler_serves_the_interval_a_long_run_ended_in() {
@@ -4150,6 +4169,29 @@ fn the_scheduler_serves_the_interval_a_long_run_ended_in() {
         got.windows(2).all(|w| w[1] == w[0] + 1),
         "an interval was skipped or served twice: {got:?}"
     );
+}
+
+/// `schedule:run` repeats sub-minute tasks until the end of the minute its command object
+/// was made in, and Artisan keeps that object. Unless the scheduler moves its clock, only a
+/// process's first run repeats anything. `scripts/scheduler-smoke.sh` has the real Laravel.
+#[test]
+fn the_scheduler_tells_each_run_what_time_it_is() {
+    let (s, runs) = scheduler_server(
+        "schedclock",
+        "$at = $this->app->make(Illuminate\\Console\\Scheduling\\ScheduleRunCommand::class)->startedAt(); \
+         file_put_contents('php://stderr', 'run ' . $n . ' is ' . (time() - $at) . \"s old\\n\");",
+    );
+    scheduler_runs(&runs, 3);
+    wait_for("the third run's clock", Duration::from_secs(5), || {
+        s.log_contents().contains("run 3 is ")
+    });
+    let log = s.log_contents();
+    for n in 1..=3 {
+        assert!(
+            (0..=1).any(|age| log.contains(&format!("run {n} is {age}s old"))),
+            "run {n} was given an old time:\n{log}"
+        );
+    }
 }
 
 /// PHP 8.5.12's tracing JIT corrupts return values in the scheduler's process, which then

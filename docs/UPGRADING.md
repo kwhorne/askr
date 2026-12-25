@@ -131,6 +131,16 @@ it means we added something that isn't additive.
 
 Nothing here is required. These are the things worth *adopting* after each upgrade.
 
+### To the next release
+
+What can bite you:
+
+- **A copy of the scheduler script is not upgraded with Askr.** If `[scheduler] script`
+  points at your own copy, copy `examples/askr-scheduler.php` again.
+- **Sub-minute tasks will run as often as they say.** They ran once a minute, apart from one
+  minute an hour. Check that a task on `everyFiveSeconds()` can bear it, and see
+  [Laravel](LARAVEL.md#scheduler) if your cache is in the database.
+
 ### To 1.15.2
 
 Worth doing soon if you run the scheduler with `opcache.jit=tracing`, the default in

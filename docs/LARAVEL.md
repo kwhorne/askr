@@ -248,6 +248,11 @@ Named queues / priority work as usual — set `--queue-script` to a runner that 
 `--scheduler-script askr/schedule.php` runs Laravel's scheduler in-process — no
 system cron entry. It's a supervised sidecar; it's respawned if it dies.
 
+Sub-minute tasks such as `everyThirtySeconds()` repeat within the minute. The process is
+replaced once an hour, and in the last minute before that they run once. While an
+application has such tasks, Laravel checks the cache about ten times a second for a pause or
+an interrupt, as it does under cron; with `CACHE_STORE=database` each check is a query.
+
 ---
 
 ## Broadcasting (Laravel Echo)

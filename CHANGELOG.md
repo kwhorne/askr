@@ -3,6 +3,23 @@
 All notable changes to Askr. From 1.0, the project follows [Semantic Versioning](https://semver.org)
 and the compatibility contract in [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Fixed
+
+- **Sub-minute tasks ran once a minute.** `everyThirtySeconds()`, `everySecond()` and the
+  like repeated only in the first minute of each scheduler process, one minute an hour.
+  Laravel decides how long to repeat from the time `schedule:run`'s command object was made,
+  and the scheduler's process keeps that object. It is now given the time of each run.
+  Tasks repeat as under cron, except in the last run before the process is recycled (once
+  an hour by default), where they run once, and with `ASKR_SCHEDULER_INTERVAL` under 60,
+  where they run once per interval.
+
+### Added
+
+- **`scripts/scheduler-smoke.sh`** runs a real Laravel schedule under the scheduler and
+  checks when its tasks ran, across a recycle. CI runs it on every change.
+
 ## 1.15.2 — 2026-12-24
 
 The scheduler no longer crashes on PHP's JIT. Upgrade if you run it with
